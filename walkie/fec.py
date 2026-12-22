@@ -44,16 +44,15 @@ def _parity(v: int) -> int:
 
 # Trellis: state = last 6 input bits, newest in bit 0.
 # next state ns has input bit b = ns & 1 and predecessors p = (ns >> 1) | (j << 5).
-_PRED = np.zeros((NSTATES, 2), dtype=np.int64)
-_S0 = np.zeros((NSTATES, 2), dtype=np.float32)
-_S1 = np.zeros((NSTATES, 2), dtype=np.float32)
+# The sign tables are indexed [j][ns >> 1][b], so one trellis step is a broadcast
+# add over the two halves of the metric vector followed by one maximum.
+_S0 = np.zeros((2, NSTATES // 2, 2), dtype=np.float32)
+_S1 = np.zeros((2, NSTATES // 2, 2), dtype=np.float32)
 for _ns in range(NSTATES):
     for _j in range(2):
-        _p = (_ns >> 1) | (_j << 5)
-        _r = ((_p << 1) | (_ns & 1)) & 0x7F
-        _PRED[_ns, _j] = _p
-        _S0[_ns, _j] = 1 - 2 * _parity(_r & G0)
-        _S1[_ns, _j] = 1 - 2 * _parity(_r & G1)
+        _r = (((_ns >> 1) | (_j << 5)) << 1 | (_ns & 1)) & 0x7F
+        _S0[_j, _ns >> 1, _ns & 1] = 1 - 2 * _parity(_r & G0)
+        _S1[_j, _ns >> 1, _ns & 1] = 1 - 2 * _parity(_r & G1)
 
 
 def viterbi_decode(soft: np.ndarray):
@@ -66,22 +65,24 @@ def viterbi_decode(soft: np.ndarray):
     y = np.asarray(soft, dtype=np.float32)
     n = len(y) // 2
     y0, y1 = y[0::2], y[1::2]
-    bm = _S0[None] * y0[:, None, None] + _S1[None] * y1[:, None, None]  # (n,64,2)
-    m = np.full(NSTATES, -1e30, dtype=np.float32)
-    m[0] = 0.0
-    dec = np.empty((n, NSTATES), dtype=bool)
-    pred = _PRED
-    for t in range(n):
-        cand = m[pred] + bm[t]
-        d = cand[:, 1] > cand[:, 0]
-        dec[t] = d
-        m = np.where(d, cand[:, 1], cand[:, 0])
-    out = np.empty(n, dtype=np.uint8)
+    bm = _S0[None] * y0[:, None, None, None] + _S1[None] * y1[:, None, None, None]   # (n,2,32,2)
+    m = np.full((n + 1, NSTATES), -1e30, dtype=np.float32)     # metric history
+    m[0, 0] = 0.0
+    cand = np.empty((2, NSTATES // 2, 2), dtype=np.float32)
+    c0, c1 = cand
+    add, maximum = np.add, np.maximum
+    # this loop runs in real time while holding the Python lock: keep it to two numpy calls
+    for prev, b, nxt in zip(m[:-1].reshape(n, 2, NSTATES // 2, 1), bm, m[1:].reshape(n, NSTATES // 2, 2)):
+        add(prev, b, cand)
+        maximum(c0, c1, nxt)
+    cands = m[:-1].reshape(n, 2, NSTATES // 2, 1) + bm
+    dec = (cands[:, 1] > cands[:, 0]).tobytes()                # one byte per (step, state)
+    out = bytearray(n)
     s = 0  # terminated: end in state 0
     for t in range(n - 1, -1, -1):
         out[t] = s & 1
-        s = int(pred[s, int(dec[t, s])])
-    return out[: n - (K - 1)], float(m[0])
+        s = (s >> 1) | (dec[t * NSTATES + s] << 5)
+    return np.frombuffer(bytes(out[: n - (K - 1)]), dtype=np.uint8), float(m[n, 0])
 
 
 def interleaver_perm(n: int) -> np.ndarray:

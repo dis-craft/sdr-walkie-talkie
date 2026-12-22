@@ -9,6 +9,11 @@ playout pulls one frame per frame period and gets one of:
     ("plc", None)            lost: codec concealment (at most plc_limit in a row)
     ("silence", None)        not talking
 
+When the buffer runs dry the receiver may only be running late (busy CPU), so the
+playout conceals but keeps waiting for the same frame. That rebuilds the cushion.
+If a later frame turns up instead, the frame really was lost on air, and the
+concealment already played counts in its place, so the delay does not grow.
+
 Latency stays bounded. GNU Radio delivers frames in bursts, so a deep buffer
 for a moment is normal. Only when even the shallowest depth over a window stays above target + 1
 (clock drift, or a backlog) are frames skipped, half the excess at a time. max_frames
@@ -16,6 +21,8 @@ is a hard cap for pathological cases.
 """
 
 import threading
+
+from . import txrxlog
 
 
 class JitterBuffer:
@@ -28,7 +35,7 @@ class JitterBuffer:
         self.buf = {}
         self.expected = None
         self.playing = False
-        self.misses = 0
+        self.misses = 0           # pops in a row with an empty buffer
         self.stats = {"played": 0, "fec": 0, "plc": 0, "dropped": 0, "late": 0}
 
     @staticmethod
@@ -47,6 +54,7 @@ class JitterBuffer:
                 d = self._ahead(seq, self.expected)
                 if d < 0:
                     self.stats["late"] += 1
+                    txrxlog.detail("PLAY", "LATE", seq=seq, behind=-d)
                     return
                 if d > 64:                      # new talk-spurt or long outage: resync
                     self.buf.clear()
@@ -76,22 +84,34 @@ class JitterBuffer:
                     if self.expected not in self.buf:
                         break
                     del self.buf[self.expected]           # skip frames: latency back toward target
+                    txrxlog.detail("PLAY", "SKIP", seq=self.expected, depth=len(self.buf))
                     self.expected = (self.expected + 1) & 0xFFFF
                     self.stats["dropped"] += 1
                 self._wmin, self._wcount = 1 << 30, 0
+            if not self.buf:                         # ran dry: conceal and wait for this frame
+                self.misses += 1
+                if self.misses > self.plc_limit:
+                    self.playing = False             # talk-spurt over: that was the fade-out, not loss
+                    self.stats["plc"] -= self.plc_limit
+                    txrxlog.detail("PLAY", "END", tail=self.plc_limit)
+                    return ("silence", None)
+                self.stats["plc"] += 1
+                txrxlog.detail("PLAY", "PLC", seq=self.expected, reason="empty")
+                return ("plc", None)
+            while self.misses and self.expected not in self.buf:     # lost on air, already concealed
+                self.expected = (self.expected + 1) & 0xFFFF
+                self.misses -= 1
+            self.misses = 0
             e = self.expected
             self.expected = (e + 1) & 0xFFFF
             if e in self.buf:
-                self.misses = 0
                 self.stats["played"] += 1
                 return ("voice", self.buf.pop(e))
-            self.misses += 1
-            if not self.buf and self.misses > self.plc_limit:
-                self.playing = False             # talk-spurt over
-                return ("silence", None)
             nxt = self.buf.get(self.expected)
             if nxt is not None:
                 self.stats["fec"] += 1
+                txrxlog.detail("PLAY", "FEC", seq=e)
                 return ("fec", nxt)
             self.stats["plc"] += 1
+            txrxlog.detail("PLAY", "PLC", seq=e, reason="lost")
             return ("plc", None)

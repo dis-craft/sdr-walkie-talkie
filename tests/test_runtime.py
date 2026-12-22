@@ -2,6 +2,8 @@
 
 import ctypes.util
 import os
+import shutil
+import subprocess
 import sys
 import time
 
@@ -57,3 +59,48 @@ def test_flowgraph_end_to_end(key, offset):
     assert s.get("rx_frames", 0) > 0.8 * s.get("tx_frames", 1)
     assert s.get("rx_fer", 1) < 0.05
     assert abs(-s.get("fll_hz", 0) + s.get("rx_resid_hz", 0) - offset) < 60
+
+
+@pytest.mark.skipif(not (HAVE_GR and HAVE_OPUS), reason="needs GNU Radio + libopus")
+def test_live_setters_and_repeated_overs():
+    """Every live control works, and later overs (with fading switched in and out) still decode."""
+    from walkie.flowgraph import Config, WalkieTalkie
+    from walkie.stats import Stats
+    st = Stats()
+    tb = WalkieTalkie(Config(profile="std", audio_in="none", audio_out="none", gui=False, esn0_db=15), st)
+    tb.start()
+    try:
+        time.sleep(1)
+        tb.set_sync_threshold(0.55)
+        assert tb.vrx.deframer.threshold == 0.55
+        for doppler in (0, 2, 0):
+            tb.set_sim_fading(doppler)
+            before = st.get("rx_frames", 0)
+            tb.set_ptt(True)
+            time.sleep(1.5)
+            tb.set_ptt(False)
+            time.sleep(1)
+            assert st.get("rx_frames", 0) - before > (30 if doppler == 0 else 10)
+    finally:
+        tb.stop()
+        tb.wait()
+
+
+GRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "walkie_sim.grc")
+
+
+def test_grc_symbol_rates_match_profiles():
+    yaml = pytest.importorskip("yaml")
+    with open(GRC) as fh:
+        blocks = {b["name"]: b for b in yaml.safe_load(fh)["blocks"]}
+    for key, p in PROFILES.items():
+        assert eval(blocks["symbol_rate"]["parameters"]["value"], {"profile": key}) == p.symbol_rate
+
+
+@pytest.mark.skipif(not HAVE_GR or shutil.which("grcc") is None, reason="needs GNU Radio Companion")
+def test_grc_flowgraph_compiles(tmp_path):
+    subprocess.run(["grcc", "-o", str(tmp_path), GRC], check=True, capture_output=True, timeout=60)
+    made = list(tmp_path.glob("*.py"))
+    assert len(made) == 4
+    for f in made:                      # grcc itself accepts blank parameters: compiling finds them
+        compile(f.read_text(), str(f), "exec")

@@ -12,7 +12,7 @@ try:
 except ImportError:  # older PyQt5
     import sip
 
-from .. import linkbudget as lb
+from .. import linkbudget as lb, txrxlog
 from ..flowgraph import WalkieTalkie
 from ..profiles import ALPHA, PROFILES, RF_RATE, RX_SPS, SYNC_SYMS
 from ..stats import Stats
@@ -93,6 +93,8 @@ class Dashboard(QtWidgets.QMainWindow):
         self.timer.start(200)
         self.tb.start()
         self._recalc_budget()
+        if cfg.ptt:
+            self.latch.setChecked(True)      # started with --ptt: show it, and let the user release it
 
     # ================================================================ header
     def _header(self):
@@ -343,6 +345,7 @@ class Dashboard(QtWidgets.QMainWindow):
         hb = QtWidgets.QTextBrowser()
         hb.setHtml(HELP_HTML)
         t.addTab(hb, "8 Help")
+        t.addTab(self._tab_log(), "9 TX/RX log")
         names = [t.tabText(i).split(" ", 1)[1].replace("&&", "&").lower() for i in range(t.count())]
         if self.args.tab and self.args.tab.lower() in names:
             t.setCurrentIndex(names.index(self.args.tab.lower()))
@@ -508,6 +511,34 @@ class Dashboard(QtWidgets.QMainWindow):
         h.addLayout(right, 1)
         return w
 
+    def _tab_log(self):
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+        top = QtWidgets.QHBoxLayout()
+        self.log_all = QtWidgets.QCheckBox("show every frame (otherwise overs, losses and lock changes only)")
+        self.log_all.toggled.connect(lambda _: self._refresh_log(True))
+        top.addWidget(self.log_all)
+        top.addStretch(1)
+        path = txrxlog.setup()
+        lab = QtWidgets.QLabel("not saved to a file" if path == "none" else f"saved to {path}")
+        lab.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        top.addWidget(lab)
+        v.addLayout(top)
+        self.log_view = QtWidgets.QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setFont(QtGui.QFont("Monospace", 9))
+        v.addWidget(self.log_view)
+        self.log_shown = -1
+        return w
+
+    def _refresh_log(self, force=False):
+        if not force and (not self.log_view.isVisible() or self.log_shown == txrxlog.recent.count):
+            return
+        self.log_shown = txrxlog.recent.count
+        self.log_view.setPlainText("\n".join(txrxlog.recent.lines(self.log_all.isChecked())))
+        bar = self.log_view.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
     def _tab_sync(self):
         w = QtWidgets.QWidget()
         g = QtWidgets.QGridLayout(w)
@@ -554,8 +585,11 @@ class Dashboard(QtWidgets.QMainWindow):
                 "--audio-in", a.audio_in, "--audio-out", a.audio_out, "--esn0", str(self.cfg.esn0_db),
                 "--sim-offset", str(self.cfg.sim_freq_offset_hz), "--sim-ppm", str(self.cfg.sim_ppm),
                 "--sim-fading", str(self.cfg.sim_fading_hz), "--preamble-ms", str(self.tb.vtx.preamble_ms)]
+        argv += ["--log-file", a.log_file]
         if a.sidetone:
             argv.append("--sidetone")
+        if a.duplex:
+            argv.append("--duplex")
         if a.no_opus_fec:
             argv.append("--no-opus-fec")
         self.timer.stop()
@@ -674,6 +708,7 @@ class Dashboard(QtWidgets.QMainWindow):
         self._refresh_spec(s)
         self._refresh_rf(s, dbfs, usrp, pa, ant, eirp, erp, rx_dbfs, rx_dbm)
         self._refresh_sync(s)
+        self._refresh_log()
         if s.get("warning"):
             self.status.showMessage("WARNING: " + s["warning"])
         if tx_on and self.lb_auto.isChecked():

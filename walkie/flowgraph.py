@@ -177,14 +177,17 @@ class WalkieTalkie(gr.top_block):
     def _build_sim(self):
         cfg = self.cfg
         self.fading = channels.fading_model(8, max(cfg.sim_fading_hz, 0.01) / RF_RATE, False, 4.0, 7)
-        self.w_fade = blocks.multiply_const_cc(1.0 if cfg.sim_fading_hz > 0 else 0.0)
-        self.w_flat = blocks.multiply_const_cc(0.0 if cfg.sim_fading_hz > 0 else 1.0)
-        self.fade_add = blocks.add_cc()
+        # route samples through or around the fading model, so it costs no CPU when off
+        on = int(cfg.sim_fading_hz > 0)
+        self.fade_in = blocks.selector(gr.sizeof_gr_complex, 0, on)
+        self.flat = blocks.copy(gr.sizeof_gr_complex)
+        self.fade_out = blocks.selector(gr.sizeof_gr_complex, on, 0)
         self.chan = channels.channel_model(noise_voltage=0.0, frequency_offset=0.0, epsilon=1.0,
                                            taps=[1.0 + 0j], noise_seed=42, block_tags=False)
-        self.connect(self.vtx, self.fading, self.w_fade, (self.fade_add, 0))
-        self.connect(self.vtx, self.w_flat, (self.fade_add, 1))
-        self.connect(self.fade_add, self.chan)
+        self.connect(self.vtx, self.fade_in)
+        self.connect((self.fade_in, 0), self.flat, (self.fade_out, 0))
+        self.connect((self.fade_in, 1), self.fading, (self.fade_out, 1))
+        self.connect(self.fade_out, self.chan)
         self.rf_in = self.chan
         self.set_esn0_db(cfg.esn0_db)
         self.set_sim_freq_offset(cfg.sim_freq_offset_hz)
@@ -462,5 +465,5 @@ class WalkieTalkie(gr.top_block):
         on = doppler_hz > 0
         if on:
             self.fading.set_fDTs(doppler_hz / RF_RATE)
-        self.w_fade.set_k(1.0 if on else 0.0)
-        self.w_flat.set_k(0.0 if on else 1.0)
+        self.fade_in.set_output_index(int(on))
+        self.fade_out.set_input_index(int(on))

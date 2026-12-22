@@ -16,7 +16,9 @@ This is a long-range digital-voice walkie-talkie for a **USRP** with **GNU Radio
 - **Push-to-talk in UHD burst mode.** The transmitter is truly off between overs.
 - **Jitter buffer** with Opus FEC recovery and loss concealment.
 - **Channel simulator** for noise, carrier offset, clock error and fading, so you can test everything without a radio.
-- **Dashboard** with 8 tabs and about 30 live controls: signal chain, voice, bits and frames, modulation, spectrum and bandwidth, RF power and range calculator, receiver sync, and help.
+- **Dashboard** with 9 tabs and about 30 live controls: signal chain, voice, bits and frames, modulation, spectrum and bandwidth, RF power and range calculator, receiver sync, help, and a live TX/RX log.
+- **GNU Radio Companion flowgraph** (`walkie_sim.grc`) of the whole simulated link, using the same modem code.
+- **TX/RX logs** of every frame, and a monitor that matches what was sent with what was received.
 
 | Profile | Voice | Symbol rate | Bandwidth | Sensitivity |
 |---|---|---|---|---|
@@ -36,6 +38,23 @@ python3 walkie_talkie.py                         # simulator + dashboard (hold S
 python3 walkie_talkie.py --profile lr            # long-range profile
 python3 walkie_talkie.py --mode usrp --usrp-args "type=b200" --freq 145.0e6 --tx-gain 60
 python3 walkie_talkie.py --help                  # all options
+```
+
+### In GNU Radio Companion, without a radio
+
+```bash
+gnuradio-companion walkie_sim.grc                # press Run (F6), then hold PUSH TO TALK
+```
+
+It starts with a test tone; set *Voice source* to *Microphone* to talk (use headphones, or the speaker feeds back into the mic). Move *Es/N0*, *Carrier offset*, *Clock error* and *Fading* while it runs. To change the profile, edit the `profile` parameter block. The Codec2 profiles (`c2_*`) only reproduce speech, so the test tone sounds faint or silent there: use the microphone. Keep the file in the repository root, because its Python blocks import `walkie/`.
+
+### Logs
+
+Every run (dashboard, headless or GRC) writes `logs/txrx_<time>_<pid>.log`. To see what was sent, received, lost and concealed in each over:
+
+```bash
+python3 tools/logmon.py                          # newest log
+python3 tools/logmon.py --follow                 # live, one line per over
 ```
 
 For a first USRP test, use a cable with 40–60 dB of attenuation before any antenna. See [docs/HANDOFF.md](docs/HANDOFF.md).
@@ -64,7 +83,8 @@ A bare USRP (about 10 mW) reaches under 1 km. Details are in the report.
 walkie_talkie.py        entry point / CLI
 walkie/                 modem, FEC, codecs, jitter buffer, link budget, GNU Radio blocks, flowgraph
 walkie/gui/             dashboard
-tools/                  modem_sim.py, rx_sweep.py (FER measurements), Dockerfile (test environment)
+walkie_sim.grc          the simulated link for GNU Radio Companion
+tools/                  logmon.py (log monitor), modem_sim.py, rx_sweep.py (FER measurements), Dockerfile (test environment)
 tests/                  pytest suite
 docs/                   report, handoff, screenshots
 ```
