@@ -7,6 +7,7 @@ import numpy as np
 import pmt
 from gnuradio import gr
 
+from . import txrxlog
 from .codecs import make_codec
 from .jitter import JitterBuffer
 from .modem import Deframer, FrameCodec, PulseShaper
@@ -74,8 +75,12 @@ class VoiceTx(gr.basic_block):
                 pre = np.tile(np.array([1 + 1j, -1 - 1j], np.complex64) * np.float32(np.sqrt(0.5)), n // 2)
                 self._emit(self.shaper(pre) * self.level, sob=self.burst_mode)
                 st.add("tx_bursts")
+                self.over_frames = 0
+                txrxlog.event("TX", "START", over=st.get("tx_bursts"), profile=p.key, seq=self.seq)
             payload = self.codec.encode(pcm)
             syms, layers = self.fc.encode(self.seq, payload)
+            self.over_frames += 1
+            txrxlog.detail("TX", "FRAME", seq=self.seq, bytes=len(payload), mic_dbfs=_dbfs(float(np.mean(pcm ** 2))))
             self.seq = (self.seq + 1) & 0xFFFF
             out = self.shaper(syms) * self.level
             self._emit(out)
@@ -88,9 +93,20 @@ class VoiceTx(gr.basic_block):
                 self.in_burst = False
                 tail = self.shaper(np.zeros(self.shaper.flush_syms(), np.complex64)) * self.level
                 self._emit(tail, eob=self.burst_mode)
+                self._log_end()
             elif not self.burst_mode:
                 self._emit(np.zeros(p.frame_syms * p.tx_sps, np.complex64))
             st.set(tx_on=False)
+
+    def _log_end(self):
+        txrxlog.event("TX", "END", over=self.stats.get("tx_bursts"), frames=self.over_frames,
+                      seconds=time.time() - self.burst_t0)
+
+    def stop(self):
+        if self.in_burst:
+            self.in_burst = False
+            self._log_end()
+        return True
 
     def general_work(self, input_items, output_items):
         x = input_items[0]
@@ -139,6 +155,7 @@ class VoiceRx(gr.sync_block):
         self.fll_state = "acquire"
         self.locked_freq = None
         self.last_ok = self.last_sync = 0.0
+        self.over = None                     # running totals of the over being received
         if fll is not None:
             fll.set_loop_bandwidth(self.FLL_WIDE)
 
@@ -151,6 +168,10 @@ class VoiceRx(gr.sync_block):
         hold:    signal gone (between overs): keep the FLL frozen on the last
                  locked frequency, so the next over locks instantly. After
                  HOLD_S without any signal, go back to acquire.
+
+        On a noisy channel, chance sync matches keep arriving between overs, so
+        the FLL normally stays in track there. Leaving track on CRC failures
+        instead was tried and lost more frames at the start of the next over.
         """
         if self.fll is None:
             return
@@ -163,30 +184,74 @@ class VoiceRx(gr.sync_block):
                 self.fll_state = "track"
                 self.deframer.fll_jumped = True
                 self.stats.set(fll_mode="track (narrow)", fll_jump_hz=freq_hz)
+                txrxlog.event("RX", "FLL", state="track", jump_hz=float(freq_hz))
             self.locked_freq = self.fll.get_frequency()
         elif not locked:
             idle = now - self.last_sync
             if self.fll_state == "track" and self.locked_freq is not None:
                 self.fll_state = "hold"
                 self.stats.set(fll_mode="hold (last lock)")
+                txrxlog.event("RX", "FLL", state="hold")
             if self.fll_state == "hold":
                 if idle > self.HOLD_S:
                     self.fll.set_loop_bandwidth(self.FLL_WIDE)
                     self.fll_state = "acquire"
                     self.deframer.fll_jumped = False
                     self.stats.set(fll_mode="acquire (wide)")
+                    txrxlog.event("RX", "FLL", state="acquire")
                 else:
                     self.fll.set_frequency(self.locked_freq)   # frozen while nobody talks
 
+    def set_threshold(self, t: float):
+        self.deframer.threshold = float(t)
+
+    def _log_frame(self, r, lost):
+        jbs = self.jb.stats
+        if self.over is None:
+            lost = 0                         # numbering before this over says nothing about it
+            self.over = dict(t0=time.time(), first=r["seq"], frames=0, lost=0, err=0, esn0=0.0, jb=dict(jbs))
+            txrxlog.event("RX", "START", seq=r["seq"], esn0=r["esn0_db"], offset_hz=float(r["freq_hz"]))
+        o = self.over
+        o["frames"] += 1
+        o["lost"] += lost
+        o["err"] += r["pre_fec_errors"]
+        o["esn0"] += r["esn0_db"]
+        if lost:
+            txrxlog.event("RX", "LOST", frames=lost, before_seq=r["seq"])
+        txrxlog.detail("RX", "FRAME", seq=r["seq"], esn0=r["esn0_db"], biterr=r["pre_fec_errors"],
+                       bits=self.p.coded_bits, rho=r["rho"], offset_hz=float(r["freq_hz"]), jb=len(self.jb.buf))
+
+    def _log_end(self):
+        o, self.over = self.over, None
+        d = {k: self.jb.stats[k] - o["jb"][k] for k in ("plc", "fec", "late", "dropped")}
+        txrxlog.event("RX", "END", frames=o["frames"], lost=o["lost"], esn0=o["esn0"] / o["frames"],
+                      raw_ber_pct=100 * o["err"] / (o["frames"] * self.p.coded_bits),
+                      concealed=d["plc"], rebuilt=d["fec"], late=d["late"], skipped=d["dropped"])
+
+    def stop(self):
+        if self.over:
+            self._log_end()
+        return True
+
     def work(self, input_items, output_items):
+        # When running late a call can hold several frames. Go through it in
+        # pieces, so each frame reaches the jitter buffer as soon as it is decoded.
+        x, step = input_items[0], max(64, self.p.frame_syms // 4)
+        for i in range(0, len(x), step):
+            self._receive(x[i:i + step])
+        return len(x)
+
+    def _receive(self, syms):
         st = self.stats
-        for r in self.deframer.push(input_items[0]):
+        for r in self.deframer.push(syms):
             st.set(rx_rho=r.get("rho", 0.0))
             self.last_sync = time.time()          # sync word seen: carrier is close enough
             if "freq_hz" in r and (r["ok"] or r.get("esn0_db", -9) > 3):
                 self._gear(True, r["freq_hz"])
             if not r["ok"]:
                 st.add("rx_crc_fail")
+                if "rho" in r:
+                    txrxlog.detail("RX", "BADCRC", rho=r["rho"], esn0=r["esn0_db"])
                 self.win.append((0, 1, 0, 0))
                 continue
             lost = 0
@@ -194,6 +259,7 @@ class VoiceRx(gr.sync_block):
                 gap = (r["seq"] - self.last_seq - 1) & 0xFFFF
                 lost = gap if gap < 64 else 0
             self.last_seq = r["seq"]
+            self._log_frame(r, lost)
             self.win.append((1, lost, r["pre_fec_errors"], self.p.coded_bits))
             ok = sum(w[0] for w in self.win)
             lost_w = sum(w[1] for w in self.win)
@@ -207,9 +273,11 @@ class VoiceRx(gr.sync_block):
             st.set(rx_resid_hz=getattr(self.deframer, "last_resid_hz", 0.0))
             if not self.mute:
                 self.jb.push(r["seq"], r["payload"])
-        if time.time() - self.last_sync > 0.5 + 3 * self.p.frame_ms / 1000:
+        gone = 0.5 + 3 * self.p.frame_ms / 1000
+        if time.time() - self.last_sync > gone:
             self._gear(False)
-        return len(input_items[0])
+        if self.over and time.time() - self.last_ok > gone:
+            self._log_end()
 
 
 class AudioPlayout(gr.sync_block):
@@ -265,15 +333,17 @@ class RFProbe(gr.sync_block):
         self.psd = None
         self.acc, self.n = 0.0, 0
         self.peak = 0.0
-        self.last = time.time()
+        self.last = self.last_fft = time.time()
 
     def work(self, input_items, output_items):
         x = input_items[0]
-        self.acc += float(np.sum(np.abs(x) ** 2))
+        power = x.real ** 2 + x.imag ** 2
+        self.acc += float(np.sum(power))
         self.n += len(x)
         if len(x):
-            self.peak = max(self.peak, float(np.max(np.abs(x))))
-        if len(x) >= self.nfft:
+            self.peak = max(self.peak, float(np.max(power)) ** 0.5)
+        if len(x) >= self.nfft and time.time() - self.last_fft > 0.04:     # 25 spectra/s are plenty
+            self.last_fft = time.time()
             seg = x[-self.nfft:] * self.win
             s = np.abs(np.fft.fftshift(np.fft.fft(seg))) ** 2
             self.psd = s if self.psd is None else 0.8 * self.psd + 0.2 * s

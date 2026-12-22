@@ -9,9 +9,9 @@ This report covers what was wrong with the original ADALM-Pluto flowgraph, how i
   - five voice profiles, from 16 kb/s Opus "HD" down to 1.6 kb/s Codec2 for maximum range
   - USRP burst-mode push-to-talk
   - a jitter buffer
-  - a live dashboard with eight tabs
+  - a live dashboard with nine tabs
 - In the real-time GNU Radio chain, every profile decodes voice down to about **Es/N0 = 5 dB**, with under 3 % frame loss at a 500 Hz carrier offset.
-- The decoder now takes 2–10 ms per frame. The old one took 96.8 ms per 20 ms frame.
+- The decoder now takes 1–4 ms per frame. The old one took 96.8 ms per 20 ms frame.
 - Everything except real USRP hardware and real sound cards was tested in Ubuntu 24.04 with GNU Radio 3.10.9.2. The bench tests are in [HANDOFF.md](HANDOFF.md).
 
 ![dashboard](img/tab1.png)
@@ -94,9 +94,12 @@ Each step down the table gains about 1–2 dB of sensitivity and narrows the cha
 | `walkie/gr_blocks.py` | GNU Radio blocks: `VoiceTx`, `VoiceRx`, `AudioPlayout`, probes |
 | `walkie/flowgraph.py` | Top block plus every live setter the dashboard uses |
 | `walkie/gui/` | Dashboard: main window, custom widgets, explanation texts |
+| `walkie/txrxlog.py` | TX/RX event log: every frame to a file, overs and losses to the console |
+| `walkie_sim.grc`, `walkie/grc_support.py` | The simulated link for GNU Radio Companion, and the wrappers its Python blocks use |
+| `tools/logmon.py` | Matches sent with received frames in a log and reports each over |
 | `tools/modem_sim.py` | Offline FER vs Es/N0 (ideal sync) |
 | `tools/rx_sweep.py` | FER vs Es/N0 through the real GNU Radio receive chain, with loop-parameter sweeps |
-| `tests/` | pytest: 17 numpy tests run anywhere, plus 7 codec/GNU Radio tests |
+| `tests/` | pytest: 21 numpy tests run anywhere, plus 10 codec/GNU Radio tests |
 
 ## 3. Design decisions
 
@@ -237,8 +240,19 @@ Start it with `python3 walkie_talkie.py`. Hold **SPACE** or the PTT button to ta
 | 6 RF power & range | Power at each stage in dBm and W, ERP meter, receive-side levels, range calculator for all profiles |
 | 7 Receiver sync | History charts: carrier frequency error, symbol clock error, Es/N0 per frame, sync-word match, error rates, RF levels |
 | 8 Help | Plain-language explanation of everything above |
+| 9 TX/RX log | Live event log: overs, losses, lock changes, and optionally every frame |
 
 Screenshots of every tab are in `docs/img/`. They were taken in the simulator at 10 dB with a +600 Hz offset.
+
+### 6.1 Playback starvation (fixed)
+
+On a slow CPU (a laptop in power-saver mode, about 1 GHz) the voice broke up or went silent even though every frame passed its CRC. The receiver fell behind and delivered 5 frames at a time, which is more than the jitter buffer holds. The buffer then concealed the missing frames and also discarded them when they arrived, so it never refilled.
+
+The changes, each covered by a test or an identical-output check:
+- The Viterbi decoder needs a third of the Python operations, with bit-identical results.
+- Frames go to the jitter buffer one by one, as they are decoded.
+- When the buffer runs dry it waits for the late frame instead of skipping it.
+- The fading model is bypassed when it is off.
 
 ## 7. Limitations and calibration
 

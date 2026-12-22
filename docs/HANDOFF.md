@@ -9,9 +9,11 @@ This is the checklist for picking the project up on the Ubuntu machine. It cover
 | Modem, FEC, framing, jitter buffer, link budget | Done; unit tests pass |
 | Opus and Codec2 through ctypes | Done; tested with the Ubuntu 24.04 libraries |
 | Full GNU Radio chain in the channel simulator | Done; real-time, tested with noise, offset, clock error and fading |
-| Dashboard (8 tabs, live controls) | Done; rendered and checked in Ubuntu 24.04 (offscreen) |
+| GNU Radio Companion flowgraph `walkie_sim.grc` (simulator) | Done; all five profiles run and decode |
+| TX/RX logs and `tools/logmon.py` | Done |
+| Dashboard (9 tabs, live controls) | Done; rendered and checked in Ubuntu 24.04 (offscreen) |
 | **USRP TX/RX (UHD blocks, burst tags, antennas, gains)** | **Written, never run on hardware.** Stage 2 below |
-| **Real microphone and speaker (ALSA/Pulse/PipeWire)** | **Written, never run on hardware.** Stage 1 below |
+| **Real microphone and speaker (ALSA/Pulse/PipeWire)** | Works through the sound server with virtual devices (speech in, speech out). **Not yet checked with a physical mic and speaker.** Stage 1 below |
 | dBm and W readings | Estimates from datasheet presets until calibrated (stage 3) |
 
 ## 0. Install (Ubuntu 24.04 recommended: it ships GNU Radio 3.10.9.2, the version tested)
@@ -31,7 +33,7 @@ No pip packages are needed.
 ## 1. Without radio hardware
 
 ```bash
-python3 -m pytest -q tests            # expect: 24 passed
+python3 -m pytest -q tests            # expect: 31 passed
 
 # Simulator + dashboard. Hold SPACE to talk; you hear yourself through the simulated channel
 python3 walkie_talkie.py
@@ -110,6 +112,9 @@ Check on the dashboard, in this order:
 
 | Symptom | Look at | Likely fix |
 |---|---|---|
+| Voice missing or broken, any cause | `python3 tools/logmon.py` | *lost* = the radio link; *plc* or *late* with nothing lost = the computer is too slow (next row) |
+| *late* or *plc* counts rise, frame loss 0 | `powerprofilesctl get`, `top` | Leave power-saver mode (`powerprofilesctl set balanced`), run one instance only, or raise *Jitter buffer* |
+| `gnuradio-companion` exits with *Settings schema ... 'antialiasing'* | You started it from the terminal of the VS Code **snap**, which passes on its own GTK settings | Start it from a normal terminal or the app menu |
 | `uhd` import error | `python3 -c "from gnuradio import uhd"` | `sudo apt install gnuradio uhd-host` (gr-uhd comes with them) |
 | No sync, SYNC SEEN never lights | *5 Spectrum*: is the signal there? *7 Receiver sync*: carrier error | Lower *Sync threshold* to 0.5; check the frequency and the RX antenna port; offsets above about 2.5 kHz at 4 ksym/s need the frequencies set closer |
 | Sync but CRC fails (high BER) | *4 Modulation* constellation | SNR too low or amplifier overdriven (lower *TX digital level*); for fading, try `lr` or Codec2 |

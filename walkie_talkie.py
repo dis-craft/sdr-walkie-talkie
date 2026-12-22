@@ -46,6 +46,8 @@ def parse(argv=None):
     ap.add_argument("--ptt", action="store_true", help="start transmitting")
     ap.add_argument("--headless", action="store_true", help="no GUI; print telemetry")
     ap.add_argument("--duration", type=float, default=0, help="headless run time (s), 0 = until Ctrl-C")
+    ap.add_argument("--log-file", default="",
+                    help='TX/RX log (default: a new file in logs/), "none" = console only. Read it with tools/logmon.py')
     ap.add_argument("--tab", default="", help="dashboard tab to open first")
     return ap.parse_args(argv)
 
@@ -90,6 +92,8 @@ def run_headless(a):
 
 def main(argv=None):
     a = parse(argv)
+    from walkie import txrxlog
+    txrxlog.setup(a.log_file)
     if a.headless:
         run_headless(a)
         return 0
