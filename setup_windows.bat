@@ -59,9 +59,11 @@ echo   Self-test passed.
 
 echo.
 echo [3/4] USRP firmware
+set "IMG=%LOCALAPPDATA%\walkie-talkie\uhd_images"
+if not exist "%IMG%\" mkdir "%IMG%"
 set "DL=%GR%\Library\lib\uhd\utils\uhd_images_downloader.py"
-if exist "%DL%" "%GR%\python.exe" "%DL%" -t b2xx
-if not exist "%DL%" "%GR%\Scripts\uhd_images_downloader.exe" -t b2xx
+if exist "%DL%" "%GR%\python.exe" "%DL%" -t b2xx -i "%IMG%"
+if not exist "%DL%" "%GR%\Scripts\uhd_images_downloader.exe" -t b2xx -i "%IMG%"
 if errorlevel 1 set "WARN=1"
 if errorlevel 1 echo   WARNING: no firmware, so a USRP will not work yet. Check the internet and run this again.
 

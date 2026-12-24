@@ -13,5 +13,7 @@ set "QT_PLUGIN_PATH="
 set "QT_QPA_PLATFORM_PLUGIN_PATH="
 set "CONDA_PREFIX=%~1"
 set "PATH=%~1;%~1\Library\mingw-w64\bin;%~1\Library\usr\bin;%~1\Library\bin;%~1\Scripts;%~1\bin;%SystemRoot%\System32;%PATH%"
-if exist "%~1\etc\conda\activate.d\*.bat" for /f "delims=" %%F in ('dir /b "%~1\etc\conda\activate.d\*.bat"') do call "%~1\etc\conda\activate.d\%%F"
+if exist "%~1\etc\conda\activate.d\*.bat" for /f "delims=" %%F in ('dir /b "%~1\etc\conda\activate.d\*.bat"') do call "%~1\etc\conda\activate.d\%%F" >nul 2>&1
+rem Firmware from our setup, in a folder that needs no administrator rights
+if exist "%LOCALAPPDATA%\walkie-talkie\uhd_images\usrp_b200_fw.hex" set "UHD_IMAGES_DIR=%LOCALAPPDATA%\walkie-talkie\uhd_images"
 exit /b 0
