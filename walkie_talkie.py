@@ -105,6 +105,12 @@ def run_headless(a):
 
 def main(argv=None):
     a = parse(argv)
+    try:
+        import pmt  # noqa: F401  (comes with GNU Radio)
+    except ImportError as exc:
+        print(f"This Python ({sys.executable}) has no working GNU Radio: {exc}\n" +
+              ("Start the app with run_windows.bat instead." if os.name == "nt" else "Install it: sudo apt install gnuradio"), file=sys.stderr)
+        return 3
     from walkie import radios, txrxlog
     if a.list_radios:
         print(radios.list_text())

@@ -31,3 +31,6 @@ Makefile
 logs/
 /walkie_sim.py
 /walkie_sim_*.py
+
+# Which GNU Radio run_windows.bat uses on this computer
+/.gnuradio-path

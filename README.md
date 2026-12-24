@@ -137,6 +137,27 @@ The best way to understand a step is to push it until it fails. Hold SPACE and t
 | `python3 walkie_talkie.py --esn0 12 --sim-ppm 100` | *T avg* in *1 Signal chain* moves away from 8.000 as the timing loop follows the clock. No frames are lost |
 | `python3 walkie_talkie.py --esn0 12 --sim-fading 5` | Whole frames disappear in the fades, about 1 in 5, and the decoder has to hide the gaps |
 
+## Quick start (Windows 10/11)
+
+You need [Git](https://git-scm.com/download/win). In PowerShell or Command Prompt:
+
+```
+git clone https://github.com/dis-craft/pluto-sdr-walkie-talkie.git C:\walkie
+cd C:\walkie
+.\run_windows.bat
+```
+
+The first start runs the setup, later ones go straight to the menu. The setup:
+
+1. looks for GNU Radio in the usual folders and conda environments, and tests whether it can run this app
+2. if none can, installs its own copy (628 MB download) and leaves the existing one alone
+3. runs a self-test in the simulator, then installs the USRP firmware and driver
+
+- Start the app with `run_windows.bat`, not with `python walkie_talkie.py`: another Python on the computer has no GNU Radio.
+- Options work too: `.\run_windows.bat --radio uhd --freq 2482.5e6`
+- GNU Radio in an unusual folder: `.\setup_windows.bat "D:\my folder\radioconda"`
+- A Pluto needs [Analog Devices' USB driver](https://github.com/analogdevicesinc/plutosdr-m2k-drivers-win/releases/latest).
+
 ## Quick start (Ubuntu 24.04)
 
 ```bash
