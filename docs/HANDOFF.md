@@ -25,8 +25,8 @@ sudo apt update
 sudo apt install gnuradio uhd-host python3-numpy python3-pyqt5 python3-pytest libopus0 libcodec2-1.2
 #   Ubuntu 22.04: libcodec2-1.0 instead of libcodec2-1.2
 sudo uhd_images_downloader            # FPGA/firmware images for the USRP
-git clone https://github.com/dis-craft/pluto-sdr-walkie-talkie.git
-cd pluto-sdr-walkie-talkie
+git clone https://github.com/dis-craft/sdr-walkie-talkie.git
+cd sdr-walkie-talkie
 gnuradio-config-info --version        # needs 3.10.x
 ```
 
@@ -35,7 +35,7 @@ No pip packages are needed.
 ## 1. Without radio hardware
 
 ```bash
-python3 -m pytest -q tests            # expect: 54 passed (about 70 s; close other programs, it runs in real time)
+python3 -m pytest -q tests            # expect: 56 passed (about 70 s; close other programs, it runs in real time)
 
 # Simulator + dashboard. Hold SPACE to talk; you hear yourself through the simulated channel
 python3 walkie_talkie.py

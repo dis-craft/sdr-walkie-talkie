@@ -158,6 +158,8 @@ Soft decisions are worth about 1.5 dB.
 
 ### 4.2 Full real-time GNU Radio receive chain (`tools/rx_sweep.py`)
 
+> These figures predate the current receiver, which loses more frames near threshold: in end-to-end simulator runs with `std`, about 54 % at 3 dB, 10 % at 5 dB, 3 % at 6 dB and 0.2 % at 8 dB. The 5 dB threshold used in the link budget is therefore optimistic until this is fixed.
+
 Frames lost out of 200, with a 500 Hz carrier offset. The chain includes the AGC, gear-shifted FLL, symbol sync and deframer.
 
 | Profile | 2 dB | 3 dB | 4 dB | 5 dB | 6 dB | 8 dB |

@@ -54,8 +54,8 @@ A link between two physical radios has not yet been validated.
 
 ```bash
 sudo apt install git gnuradio uhd-host python3-numpy python3-pyqt5 python3-pytest libopus0 libcodec2-1.2
-git clone https://github.com/dis-craft/pluto-sdr-walkie-talkie.git
-cd pluto-sdr-walkie-talkie
+git clone https://github.com/dis-craft/sdr-walkie-talkie.git
+cd sdr-walkie-talkie
 python3 -m pytest -q tests
 ```
 
@@ -64,7 +64,7 @@ python3 -m pytest -q tests
 Requires [Git](https://git-scm.com/download/win).
 
 ```bat
-git clone https://github.com/dis-craft/pluto-sdr-walkie-talkie.git C:\walkie
+git clone https://github.com/dis-craft/sdr-walkie-talkie.git C:\walkie
 cd C:\walkie
 .\run_windows.bat
 ```
@@ -173,15 +173,19 @@ flowchart LR
 
 ## Performance
 
-The modem operates down to approximately 5 dB Es/N0. End-to-end latency is about 250 ms. The following simulator results use the `std` profile and a test tone:
+With ideal synchronisation, the modem needs 3–4.5 dB Es/N0 for under 1 % frame loss, depending on the profile. The complete receiver currently needs more (see [Known limitations](#known-limitations)). End-to-end latency is about 250 ms.
+
+The following simulator results use the `std` profile and a test tone, with three 25-second runs per condition:
 
 | Condition | Arguments | Frame loss |
 |---|---|---|
-| Es/N0 5 dB | `--esn0 5` | Negligible |
-| Es/N0 3 dB | `--esn0 3` | ~20 % |
+| Es/N0 8 dB | `--esn0 8` | 0.2 % |
+| Es/N0 6 dB | `--esn0 6` | 3 % |
+| Es/N0 5 dB | `--esn0 5` | 10 % |
+| Es/N0 3 dB | `--esn0 3` | 54 % |
 | 4 kHz carrier offset | `--esn0 12 --sim-offset 4000` | None |
 | 100 ppm clock error | `--esn0 12 --sim-ppm 100` | None |
-| 5 Hz Rayleigh fading | `--esn0 12 --sim-fading 5` | ~20 % |
+| 5 Hz Rayleigh fading | `--esn0 12 --sim-fading 5` | 19 % |
 
 Predicted range at 145 MHz with the `std` profile and a 5 W amplifier:
 
@@ -236,6 +240,7 @@ for frame in decoder.push(symbols):
 
 ## Known limitations
 
+- **Weak-signal performance:** carrier tracking in the current receiver loses frames near threshold, about 10 % at 5 dB Es/N0 in the `std` profile. The calculated sensitivity and range figures assume a 5 dB threshold and are therefore optimistic.
 - **Pluto frame loss:** single-device loopback at 2482.5 MHz lost 17 % of frames at 18 dB Es/N0. The cause is under investigation.
 - **Carrier search range:** acquisition is limited to ±40 kHz. Two Plutos can exceed this at higher frequencies; use `--ppm` to correct each radio.
 - **Opus in-band FEC:** libopus 1.4 omits redundant frames at 16 kb/s and below, so lost frames are concealed rather than recovered, even when logged as `rebuilt`. In the `std` profile, enabling FEC also reduces audio bandwidth from 8 kHz to 4 kHz; use `--no-opus-fec` to avoid this.
