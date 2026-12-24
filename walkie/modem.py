@@ -140,16 +140,20 @@ class Deframer:
         self.threshold = threshold
         self.track_window = track_window
         self.last_resid_hz = 0.0
-        self.h = 0.0
         # frequency hypotheses (cycles/symbol) tried while searching; the
         # non-coherent sync metric tolerates about +/-0.03 around each one
         self.hyps = [0.0, 0.05, -0.05, 0.1, -0.1]
         self.fll_jumped = False     # set by the GNU Radio block after it re-tunes the FLL
+        self.sync_events = 0
+        self.reset()
+
+    def reset(self):
+        """Forget the current over and search again."""
+        self.h = 0.0
         self.skip = 0
         self.buf = np.zeros(0, dtype=np.complex64)
         self.tracking = False
         self.misses = 0
-        self.sync_events = 0
 
     def _rho(self, buf: np.ndarray):
         """Sync metric per position, in [0, 1].

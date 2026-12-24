@@ -5,7 +5,7 @@
     python3 tools/logmon.py --follow        # live, one line per over
     python3 tools/logmon.py logs/x.log --max-loss 3   # exit code 1 if any over loses more than 3 %
 
-TX and RX lines must be in the same log (simulator, or one USRP with --duplex).
+TX and RX lines must be in the same log (simulator, or one radio with --duplex).
 """
 import argparse
 import glob

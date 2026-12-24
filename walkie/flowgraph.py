@@ -1,23 +1,24 @@
-"""GNU Radio top block: audio -> modem -> (USRP | channel simulator) -> modem -> audio.
+"""GNU Radio top block: audio -> modem -> (radio | channel simulator) -> modem -> audio.
 
     mic/tone -> DC block -> HPF -> LPF -> [AGC] -> gain -> soft limiter -> VoiceTx
-    VoiceTx (RF_RATE) -> USRP sink (burst tags)       [usrp mode]
-                      -> fading -> AWGN/offset/drift  [sim mode]
-    USRP source / sim -> resample to 4 samples/symbol -> AGC -> FLL (band edge)
-       -> RRC matched filter -> Gardner symbol sync -> Costas -> VoiceRx
+    VoiceTx (RF_RATE) -> radio (radios.py)            [a real radio]
+                      -> fading -> AWGN/offset/drift  [simulator]
+    radio / simulator -> receiver.RxChain -> VoiceRx
     VoiceRx -> jitter buffer -> AudioPlayout -> volume -> speaker
 """
 
 import math
+import time
 from dataclasses import dataclass, field
 
 from gnuradio import analog, blocks, channels, digital, filter, gr
 from gnuradio.fft import window
 from gnuradio.filter import firdes
 
-from . import gr_blocks as wb
+from . import gr_blocks as wb, radios
 from .jitter import JitterBuffer
-from .profiles import ALPHA, AUDIO_RATE, PROFILES, RF_RATE, RX_SPS
+from .profiles import AUDIO_RATE, PROFILES, RF_RATE, RX_SPS
+from .receiver import CarrierFinder, RxChain
 from .stats import Stats
 
 
@@ -36,19 +37,20 @@ def _clock(rate: int):
 
 @dataclass
 class Config:
-    mode: str = "sim"                 # "sim" or "usrp"
+    radio: str = "sim"                # "sim", "auto" or a key of radios.BACKENDS
+    radio_args: str = ""              # which device, "" = the first one found
     profile: str = "std"
     tx_freq: float = 433.92e6
     rx_freq: float = 433.92e6
-    usrp_args: str = ""
-    tx_gain: float = 50.0
-    rx_gain: float = 40.0
+    ppm: float = 0.0                  # crystal error of this radio, corrected when tuning
+    tx_gain: float = None             # None = a bit above the middle of the radio's range
+    rx_gain: float = None
     tx_antenna: str = "TX/RX"
     rx_antenna: str = "TX/RX"         # same port: half-duplex through the T/R switch
     audio_in: str = ""                # "" default device, "none" = test tone only
     audio_out: str = ""               # "" default device, "none" = discard
     sidetone: bool = False
-    duplex: bool = False              # keep RX live while transmitting (single-USRP cable loopback)
+    duplex: bool = False              # keep RX live while transmitting (cable loopback on one radio)
     opus_fec: bool = True
     preamble_ms: int = 80
     tx_level: float = 0.4             # RMS amplitude at the DAC (full scale 1.0)
@@ -62,6 +64,10 @@ class Config:
     gui: bool = True
     extras: dict = field(default_factory=dict)
 
+    @property
+    def sim(self) -> bool:
+        return self.radio == "sim"
+
 
 MAX_NOUTPUT = 2048   # small work chunks keep latency and burstiness low
 
@@ -74,15 +80,19 @@ class WalkieTalkie(gr.top_block):
         self.sinks = {}
         jb_frames = cfg.jitter_frames or max(2, math.ceil(60 / p.frame_ms))
         self.jb = JitterBuffer(target_frames=jb_frames, max_frames=max(25, 1000 // p.frame_ms))
-        stats.set(profile=p.key, mode=cfg.mode, tx_freq=cfg.tx_freq, rx_freq=cfg.rx_freq,
+        # first, because it fails when the radio is missing
+        self.radio = None if cfg.sim else radios.open_radio(cfg, stats)
+        if cfg.sim:
+            cfg.tx_gain, cfg.rx_gain = cfg.tx_gain or 50.0, cfg.rx_gain or 40.0
+        stats.set(profile=p.key, radio=cfg.radio, tx_freq=cfg.tx_freq, rx_freq=cfg.rx_freq,
                   tx_gain=cfg.tx_gain, rx_gain=cfg.rx_gain, rf_rate=RF_RATE, ptt=cfg.ptt,
                   jb_target=jb_frames)
         self._build_audio_tx()
         self._build_modem_tx()
-        if cfg.mode == "usrp":
-            self._build_usrp()
-        else:
+        if cfg.sim:
             self._build_sim()
+        else:
+            self.rf_in = self.radio.attach(self, self.vtx)
         self._build_rx()
         self._build_audio_rx()
         if cfg.gui:
@@ -131,47 +141,18 @@ class WalkieTalkie(gr.top_block):
 
     # ------------------------------------------------------------------ TX modem
     def _build_modem_tx(self):
-        cfg = self.cfg
-        self.vtx = wb.VoiceTx(self.p, self.stats, burst_mode=(cfg.mode == "usrp"),
+        cfg, radio = self.cfg, self.radio
+        fill = radio.taken if radio and radio.can_tx and not radio.burst_tags else None
+        self.vtx = wb.VoiceTx(self.p, self.stats, burst_mode=bool(radio) and not fill, fill=fill,
                               opus_fec=cfg.opus_fec, preamble_ms=cfg.preamble_ms, level=cfg.tx_level)
         self.vtx.set_min_output_buffer(1 << 17)
+        if radio:
+            self.vtx.hang = radio.hang_s
+            if radio.can_tx:
+                self.vtx.keyer = radio.key
         self.connect(self.tx_audio, self.vtx)
         self.tx_probe = wb.RFProbe(self.stats, "tx", RF_RATE)
         self.connect(self.vtx, self.tx_probe)
-
-    # ------------------------------------------------------------------ RF: USRP
-    def _build_usrp(self):
-        from gnuradio import uhd
-        cfg = self.cfg
-        sa = uhd.stream_args(cpu_format="fc32", args="", channels=[0])
-        self.usrp_tx = uhd.usrp_sink(cfg.usrp_args, sa, "")          # "" -> honour tx_sob/tx_eob
-        self.usrp_rx = uhd.usrp_source(cfg.usrp_args, uhd.stream_args(cpu_format="fc32", args="", channels=[0]))
-        for dev in (self.usrp_tx, self.usrp_rx):
-            dev.set_samp_rate(RF_RATE)
-        self.usrp_tx.set_center_freq(cfg.tx_freq, 0)
-        self.usrp_rx.set_center_freq(cfg.rx_freq, 0)
-        self.usrp_tx.set_gain(cfg.tx_gain, 0)
-        self.usrp_rx.set_gain(cfg.rx_gain, 0)
-        for dev, ant in ((self.usrp_tx, cfg.tx_antenna), (self.usrp_rx, cfg.rx_antenna)):
-            try:
-                dev.set_antenna(ant, 0)
-            except RuntimeError as exc:
-                self.stats.set(warning=f"antenna {ant}: {exc}")
-        try:
-            self.usrp_rx.set_bandwidth(200e3, 0)
-            self.usrp_tx.set_bandwidth(200e3, 0)
-            self.usrp_rx.set_auto_dc_offset(True, 0)
-        except Exception:
-            pass
-        tx_r, rx_r = self.usrp_tx.get_gain_range(0), self.usrp_rx.get_gain_range(0)
-        self.stats.set(usrp_tx_rate=self.usrp_tx.get_samp_rate(), usrp_rx_rate=self.usrp_rx.get_samp_rate(),
-                       tx_gain_range=(tx_r.start(), tx_r.stop()), rx_gain_range=(rx_r.start(), rx_r.stop()),
-                       usrp_name=self.usrp_rx.get_usrp_info(0).get("mboard_id", "USRP")
-                       if hasattr(self.usrp_rx, "get_usrp_info") else "USRP")
-        if abs(self.usrp_rx.get_samp_rate() - RF_RATE) > 1:
-            self.stats.set(warning=f"USRP rate {self.usrp_rx.get_samp_rate():.0f} != {RF_RATE}")
-        self.connect(self.vtx, self.usrp_tx)
-        self.rf_in = self.usrp_rx
 
     # ------------------------------------------------------------------ RF: simulator
     def _build_sim(self):
@@ -196,29 +177,28 @@ class WalkieTalkie(gr.top_block):
     # ------------------------------------------------------------------ RX modem
     def _build_rx(self):
         p, cfg = self.p, self.cfg
-        g = math.gcd(p.rx_rate, RF_RATE)
         self.rx_probe = wb.RFProbe(self.stats, "rx", RF_RATE)
-        self.rx_resamp = filter.rational_resampler_ccc(interpolation=p.rx_rate // g,
-                                                       decimation=RF_RATE // g, taps=[], fractional_bw=0.45)
-        self.rx_agc = analog.agc2_cc(1e-2, 1e-3, 1.0, 1.0)
-        self.rx_agc.set_max_gain(1e5)
-        self.fll = digital.fll_band_edge_cc(RX_SPS, ALPHA, 11 * RX_SPS + 1, wb.VoiceRx.FLL_WIDE)
-        self.rrc = filter.fir_filter_ccf(1, firdes.root_raised_cosine(1.0, p.rx_rate, p.symbol_rate,
-                                                                       ALPHA, 11 * RX_SPS))
-        self.ssync = digital.symbol_sync_cc(digital.TED_GARDNER, RX_SPS, 0.02, 1.0, 1.0, 1.5, 1,
-                                            digital.constellation_qpsk().base(), digital.IR_MMSE_8TAP, 128, [])
+        rx = self.rx = RxChain(p)
+        self.fll, self.rrc, self.ssync = rx.fll, rx.rrc, rx.ssync
         self.costas = digital.costas_loop_cc(0.02, 4, False)
-        self.vrx = wb.VoiceRx(p, self.stats, self.jb, cfg.sync_threshold, fll=self.fll)
+        self.vrx = wb.VoiceRx(p, self.stats, self.jb, cfg.sync_threshold, front=rx)
+        if self.radio and not cfg.duplex:                       # half duplex: never listen to ourselves
+            self.vrx.deaf, self.vrx.is_own = self.vtx.on_air, self.vtx.is_own
+        # how far off frequency another radio can be: our crystal error plus a poor one at the other end
+        search = min(40e3, (self.radio.tolerance_ppm + 25) * 1e-6 * cfg.rx_freq) if self.radio else 5e3
+        self.finder = CarrierFinder(p, search, self.vrx.retune,
+                                    enabled=lambda: not (self.vrx.deaf() or self.vrx.receiving()))
         self.connect(self.rf_in, self.rx_probe)
+        self.connect(self.rf_in, self.finder)
         # Data path: no Costas. Carrier phase comes from each frame's sync word
         # plus feed-forward tracking in the deframer (no cycle slips at low SNR).
-        self.connect(self.rf_in, self.rx_resamp, self.rx_agc, self.fll, self.rrc, self.ssync, self.vrx)
+        rx.connect(self, self.rf_in, self.vrx)
         # Costas loop on a side branch, for the constellation display and telemetry only.
         self.connect(self.ssync, self.costas)
         # telemetry taps (Python blocks must stay referenced, or they are garbage-collected)
         self.probes = [
             # the band-edge FLL only fills its optional outputs when all 4 are connected
-            ((self.fll, 1), wb.ValueProbe(self.stats, "fll_hz", p.rx_rate / (2 * math.pi))),
+            ((self.fll, 1), wb.ValueProbe(self.stats, "fll_hz", p.rx_rate / (2 * math.pi), plus=lambda: -rx.tuned_hz)),
             ((self.fll, 2), blocks.null_sink(gr.sizeof_float)),
             ((self.fll, 3), blocks.null_sink(gr.sizeof_float)),
             ((self.costas, 1), wb.ValueProbe(self.stats, "costas_hz", p.symbol_rate / (2 * math.pi))),
@@ -352,10 +332,19 @@ class WalkieTalkie(gr.top_block):
         gr.top_block.start(self, max_noutput_items)
 
     # ------------------------------------------------------------------ live controls
+    def stop(self):
+        if self.radio and self.radio.can_tx:
+            self.vtx.ptt = False
+            self.radio.key(False)
+            time.sleep(0.05)                # its settings travel through the running flowgraph
+        gr.top_block.stop(self)
+
     def set_ptt(self, on: bool):
+        if on and self.radio and not self.radio.can_tx:
+            self.stats.set(warning=f"{self.radio.name} can only receive")
+            on = False
         self.cfg.ptt = bool(on)
         self.vtx.set_ptt(on)
-        self.vrx.mute = bool(on) and self.cfg.mode == "usrp" and not self.cfg.duplex   # half duplex
         self.stats.set(ptt=bool(on))
 
     def set_input(self, mic: float, tone: float):
@@ -388,7 +377,7 @@ class WalkieTalkie(gr.top_block):
     def set_tx_level(self, lvl: float):
         self.cfg.tx_level = lvl
         self.vtx.level = lvl
-        if self.cfg.mode == "sim":
+        if self.cfg.sim:
             self.set_esn0_db(self.cfg.esn0_db)
 
     def set_preamble_ms(self, ms: int):
@@ -403,16 +392,16 @@ class WalkieTalkie(gr.top_block):
 
     def set_tx_freq(self, f: float):
         self.cfg.tx_freq = f
-        if self.cfg.mode == "usrp":
-            self.usrp_tx.set_center_freq(f, 0)
+        if self.radio:
+            self.radio.set_tx_freq(f)
         if "tx_fft" in self.sinks:
             self.sinks["tx_fft"].set_frequency_range(f, RF_RATE)
         self.stats.set(tx_freq=f)
 
     def set_rx_freq(self, f: float):
         self.cfg.rx_freq = f
-        if self.cfg.mode == "usrp":
-            self.usrp_rx.set_center_freq(f, 0)
+        if self.radio:
+            self.radio.set_rx_freq(f)
         for k in ("rx_fft", "rx_wf"):
             if k in self.sinks:
                 self.sinks[k].set_frequency_range(f, RF_RATE)
@@ -420,27 +409,24 @@ class WalkieTalkie(gr.top_block):
 
     def set_tx_gain(self, g: float):
         self.cfg.tx_gain = g
-        if self.cfg.mode == "usrp":
-            self.usrp_tx.set_gain(g, 0)
+        if self.radio:
+            self.radio.set_tx_gain(g)
         self.stats.set(tx_gain=g)
 
     def set_rx_gain(self, g: float):
         self.cfg.rx_gain = g
-        if self.cfg.mode == "usrp":
-            self.usrp_rx.set_gain(g, 0)
+        if self.radio:
+            self.radio.set_rx_gain(g)
         self.stats.set(rx_gain=g)
 
-    def set_usrp_rx_agc(self, on: bool):
-        if self.cfg.mode == "usrp":
-            try:
-                self.usrp_rx.set_rx_agc(bool(on), 0)
-            except Exception as exc:
-                self.stats.set(warning=f"RX AGC not supported: {exc}")
+    def set_radio_rx_agc(self, on: bool):
+        if self.radio:
+            self.radio.set_rx_agc(bool(on))
 
     # simulator
     def set_esn0_db(self, esn0_db: float):
         """Noise so that Es/N0 over the symbol rate equals esn0_db (while transmitting)."""
-        if self.cfg.mode != "sim":
+        if not self.cfg.sim:
             return
         self.cfg.esn0_db = esn0_db
         ps = self.cfg.tx_level ** 2
@@ -449,17 +435,17 @@ class WalkieTalkie(gr.top_block):
         self.stats.set(sim_esn0_db=esn0_db)
 
     def set_sim_freq_offset(self, hz: float):
-        if self.cfg.mode == "sim":
+        if self.cfg.sim:
             self.cfg.sim_freq_offset_hz = hz
             self.chan.set_frequency_offset(hz / RF_RATE)
 
     def set_sim_ppm(self, ppm: float):
-        if self.cfg.mode == "sim":
+        if self.cfg.sim:
             self.cfg.sim_ppm = ppm
             self.chan.set_timing_offset(1.0 + ppm * 1e-6)
 
     def set_sim_fading(self, doppler_hz: float):
-        if self.cfg.mode != "sim":
+        if not self.cfg.sim:
             return
         self.cfg.sim_fading_hz = doppler_hz
         on = doppler_hz > 0

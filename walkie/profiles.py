@@ -10,14 +10,14 @@ lets in less noise and so improves sensitivity:
     sensitivity gain (dB) = 10*log10(Rs_old / Rs_new)
 
 All symbol rates divide RF_RATE exactly, so the TX pulse shaper works at an
-integer number of samples per symbol and the USRP can produce RF_RATE
+integer number of samples per symbol and a USRP can produce RF_RATE
 exactly on every model (B2xx auto clock, N2xx 100 MHz, X3xx 200 MHz).
 """
 
 from dataclasses import dataclass
 
 AUDIO_RATE = 16_000      # Hz, mic / speaker sample rate
-RF_RATE = 200_000        # complex samples/s exchanged with the USRP
+RF_RATE = 200_000        # complex samples/s exchanged with the radio backend
 RX_SPS = 8               # samples/symbol inside the RX synchroniser (room for band edges + offset)
 ALPHA = 0.25             # root-raised-cosine roll-off
 SYNC_SYMS = 32           # QPSK symbols in each frame's sync word

@@ -26,16 +26,17 @@ STAGES = {
     "rrc": ("Pulse shaping", "Each symbol is shaped as a root-raised-cosine pulse (roll-off 0.25). The signal "
             "then occupies only Rs x 1.25 Hz and the symbols do not smear into each other after the "
             "matching receive filter."),
-    "rfout": ("RF output", "The USRP converts the baseband I/Q to the carrier frequency. Power is set by the "
-              "digital level (dBFS), the USRP TX gain and any external amplifier. Between overs the USRP "
-              "is switched off completely by burst tags, so there is no idle carrier."),
-    "rfin": ("RF input", "Samples from the USRP at 200 kS/s. The dashboard shows the raw level (dBFS) and an "
+    "rfout": ("RF output", "The radio converts the baseband I/Q to the carrier frequency. Power is set by the "
+              "digital level (dBFS), the TX gain and any external amplifier. Between overs the transmitter "
+              "is switched off, so there is no idle carrier."),
+    "rfin": ("RF input", "Samples from the radio at 200 kS/s. The dashboard shows the raw level (dBFS) and an "
              "estimate in dBm, which needs calibrating for your board and frequency."),
-    "agc": ("Resample + AGC", "Brings the signal to 8 samples per symbol and normalises its level, so the "
-            "loops behave the same for weak and strong signals."),
+    "agc": ("Channel filter + level", "Cuts out the wanted channel, brings it to 8 samples per symbol and "
+            "normalises its level, so the loops behave the same for weak and strong signals."),
     "fll": ("Frequency lock (FLL)", "Two radios never sit on exactly the same frequency: crystals differ by "
-            "a few ppm, about 1 kHz at 433 MHz. The band-edge FLL measures the offset and removes it. It "
-            "acquires with a wide loop, then narrows once frames are found, to cut jitter."),
+            "a few ppm, about 1 kHz at 433 MHz. The preamble at the start of each over is a pair of tones, and "
+            "their midpoint shows the exact offset (tuned). From then on the band-edge FLL follows it (track) with "
+            "a narrow loop. If the preamble was missed, the FLL searches by itself with a wide loop (acquire)."),
     "timing": ("Matched filter + timing", "The receive RRC filter maximises SNR. The Gardner loop then finds "
                "the best instant to sample each symbol. T avg is the measured samples per symbol: 8.000 "
                "is perfect, and any difference is the clock error between the radios."),
@@ -55,7 +56,7 @@ STAGES = {
     "dec": ("Voice decoder", "Turns the codec bytes back into audio. 'voice' means a normal frame, 'fec' a "
             "frame rebuilt from redundancy, 'plc' a concealed (guessed) frame, 'silence' that nobody is "
             "talking."),
-    "spk": ("Speaker", "The decoded voice. In USRP mode the receiver is muted while you transmit (half-duplex), "
+    "spk": ("Speaker", "The decoded voice. With a real radio the receiver is muted while you transmit (half-duplex), "
             "like any walkie-talkie."),
 }
 
@@ -70,7 +71,8 @@ offset or a clock error, or switch on fading. Watch the constellation, BER and F
 the margins.</li>
 <li><b>Pick a profile.</b> HD sounds best. The Codec2 profiles reach about 7 dB further (roughly 1.5x the
 distance on the ground). Change it under Modem and press Apply &amp; Restart.</li>
-<li><b>Go on air</b> (licensed or licence-free bands only): restart with <code>--mode usrp</code>. Do a cable
+<li><b>Go on air</b> (licensed or licence-free bands only): choose the radio under Modem and press Apply &amp; Restart,
+or start with <code>--radio uhd</code> (USRP) or <code>--radio pluto</code>. Do a cable
 test first, with 30-60 dB of attenuation between the two radios.</li>
 </ol>
 <h3>Units</h3>

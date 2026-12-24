@@ -166,6 +166,32 @@ def test_jitter_buffer_fade_out_is_not_counted_as_loss():
     assert jb.stats["plc"] == 0
 
 
+@pytest.mark.parametrize("first,second", [(40000, 100), (100, 40000), (30, 5)])
+def test_jitter_buffer_quick_reply_of_another_radio(first, second):
+    """Radios count on their own. A reply during the fade-out must play from its first frame."""
+    jb = JitterBuffer(target_frames=2)
+    for i in range(5):
+        jb.push(first + i, b"a")
+    assert [jb.pop() for _ in range(5)] == [("voice", b"a")] * 5
+    assert [jb.pop()[0] for _ in range(2)] == ["plc"] * 2                          # fading out
+    for i in range(5):
+        jb.push(second + i, b"b")
+    assert [jb.pop() for _ in range(5)] == [("voice", b"b")] * 5
+    assert jb.stats["late"] == jb.stats["plc"] == 0
+
+
+def test_jitter_buffer_leftover_frame_does_no_harm():
+    """A single frame never starts playing, and must not disturb the next talker either."""
+    jb = JitterBuffer(target_frames=2, plc_limit=3)
+    jb.push(7, b"x")
+    assert [jb.pop()[0] for _ in range(10)] == ["silence"] * 10 and jb.depth() == 0
+    jb.push(8, b"x")                                                               # leftover, still waiting
+    for i in range(3):
+        jb.push(50000 + i, b"b")
+    assert [jb.pop()[0] for _ in range(3)] == ["voice"] * 3
+    assert [jb.pop()[0] for _ in range(5)][-1] == "silence"                        # no endless concealment
+
+
 # ---------------------------------------------------------------- log monitor
 def test_log_monitor_matches_tx_with_rx():
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tools"))
