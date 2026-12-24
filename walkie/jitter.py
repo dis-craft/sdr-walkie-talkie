@@ -18,6 +18,10 @@ Latency stays bounded. GNU Radio delivers frames in bursts, so a deep buffer
 for a moment is normal. Only when even the shallowest depth over a window stays above target + 1
 (clock drift, or a backlog) are frames skipped, half the excess at a time. max_frames
 is a hard cap for pathological cases.
+
+Frames of one talker arrive in order: a radio link delays them but cannot reorder them.
+So a sequence number that jumps back, or far ahead, is another talker (each radio counts
+on its own), and the buffer starts afresh with it.
 """
 
 import threading
@@ -34,8 +38,10 @@ class JitterBuffer:
         self.lock = threading.Lock()
         self.buf = {}
         self.expected = None
+        self.last = None          # newest sequence number pushed
         self.playing = False
         self.misses = 0           # pops in a row with an empty buffer
+        self.waited = 0           # pops in a row with too few frames to start
         self.stats = {"played": 0, "fec": 0, "plc": 0, "dropped": 0, "late": 0}
 
     @staticmethod
@@ -50,15 +56,18 @@ class JitterBuffer:
 
     def push(self, seq: int, payload: bytes):
         with self.lock:
-            if self.playing and self.expected is not None:
-                d = self._ahead(seq, self.expected)
-                if d < 0:
-                    self.stats["late"] += 1
-                    txrxlog.detail("PLAY", "LATE", seq=seq, behind=-d)
-                    return
-                if d > 64:                      # new talk-spurt or long outage: resync
-                    self.buf.clear()
-                    self.playing = False
+            step = 1 if self.last is None else self._ahead(seq, self.last)
+            if step == 0 or (self.playing and 0 < step <= 64 and self._ahead(seq, self.expected) < 0):
+                self.stats["late"] += 1
+                txrxlog.detail("PLAY", "LATE", seq=seq)
+                return
+            if not 0 < step <= 64:              # another talker, or a long outage
+                txrxlog.detail("PLAY", "RESYNC", seq=seq, after=self.last, unplayed=len(self.buf))
+                if self.playing:
+                    self.stats["plc"] -= self.misses     # that was the fade-out of the last talker
+                self.buf.clear()
+                self.playing, self.misses = False, 0
+            self.last, self.waited = seq, 0
             self.buf[seq] = payload
             if len(self.buf) > self.max:
                 for s in sorted(self.buf, key=lambda s: self._ahead(s, seq))[: len(self.buf) - self.target]:
@@ -75,6 +84,10 @@ class JitterBuffer:
                     self.expected = min(self.buf, key=lambda s: self._ahead(s, ref))
                     self.playing, self.misses = True, 0
                 else:
+                    self.waited += 1
+                    if self.buf and self.waited > self.target + 2:   # a lone frame is not speech
+                        txrxlog.detail("PLAY", "DISCARD", frames=len(self.buf))
+                        self.buf.clear()
                     return ("silence", None)
             self._wmin = min(self._wmin, len(self.buf))
             self._wcount += 1

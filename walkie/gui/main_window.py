@@ -12,7 +12,7 @@ try:
 except ImportError:  # older PyQt5
     import sip
 
-from .. import linkbudget as lb, txrxlog
+from .. import linkbudget as lb, radios, txrxlog
 from ..flowgraph import WalkieTalkie
 from ..profiles import ALPHA, PROFILES, RF_RATE, RX_SPS, SYNC_SYMS
 from ..stats import Stats
@@ -20,12 +20,16 @@ from . import widgets as W
 from .texts import HELP_HTML, STAGES
 
 # Typical datasheet figures. They are starting points only: calibrate with a power meter.
-USRP_PRESETS = {
+RADIO_PRESETS = {
     "B200 / B210 / B200mini": dict(pmax=10.0, gmax=89.75, nf=8.0, rx_fs0=-15.0),
     "N200 / N210 + WBX": dict(pmax=17.0, gmax=31.5, nf=5.0, rx_fs0=-10.0),
     "X300 / X310 + UBX": dict(pmax=18.0, gmax=31.5, nf=5.0, rx_fs0=-10.0),
     "B205mini / E3xx": dict(pmax=10.0, gmax=89.75, nf=8.0, rx_fs0=-15.0),
+    "ADALM-Pluto": dict(pmax=7.0, gmax=89.75, nf=5.0, rx_fs0=-15.0),
+    "Other": dict(pmax=5.0, gmax=60.0, nf=8.0, rx_fs0=-10.0),
 }
+
+RADIOS = [("sim", "Simulator (no radio)"), ("uhd", "USRP"), ("pluto", "ADALM-Pluto"), ("soapy", "Other (SoapySDR)")]
 
 BANDS = [
     ("Custom", None),
@@ -67,9 +71,11 @@ class Dashboard(QtWidgets.QMainWindow):
         self.stats = Stats()
         self.tb = WalkieTalkie(cfg, self.stats)
         self.p = PROFILES[cfg.profile]
-        self.preset = USRP_PRESETS["B200 / B210 / B200mini"]
+        self.radio_name = self.stats.get("radio_name", "")
+        self.can_tx = self.stats.get("can_tx", True)
+        self.preset = RADIO_PRESETS[self.tb.radio.preset if self.tb.radio else "B200 / B210 / B200mini"]
         self.last_tx_seq = self.last_rx_seq = None
-        self.setWindowTitle(f"SDR Digital Voice Walkie-Talkie: {self.p.name} [{cfg.mode.upper()}]")
+        self.setWindowTitle(f"SDR Digital Voice Walkie-Talkie: {self.p.name} [{self.radio_name or 'SIMULATOR'}]")
         self.resize(1600, 980)
         self.setStyleSheet(STYLE)
 
@@ -84,8 +90,9 @@ class Dashboard(QtWidgets.QMainWindow):
         split.setSizes([360, 1240])
         v.addWidget(split, 1)
         self.status = self.statusBar()
-        self.status.showMessage("SIMULATION: nothing is transmitted on air" if cfg.mode == "sim"
-                                else "USRP LIVE RF: you are responsible for licence and power limits")
+        self.status.showMessage("SIMULATION: nothing is transmitted on air" if cfg.sim
+                                else f"{self.radio_name} LIVE RF: you are responsible for licence and power limits" if self.can_tx
+                                else f"{self.radio_name}: this radio can only receive")
 
         QtWidgets.QApplication.instance().installEventFilter(self)
         self.timer = QtCore.QTimer(self)
@@ -104,7 +111,7 @@ class Dashboard(QtWidgets.QMainWindow):
         title = QtWidgets.QLabel(f"<b style='font-size:15pt'>SDR Walkie-Talkie</b><br>"
                                  f"<span style='color:#4fc3f7'>{self.p.name}</span> | "
                                  f"{self.p.summary}<br><span style='color:#ffca28'>"
-                                 f"{'SIMULATED CHANNEL' if self.cfg.mode == 'sim' else 'USRP LIVE RF'}</span>")
+                                 f"{'SIMULATED CHANNEL' if self.cfg.sim else self.radio_name + ' LIVE RF'}</span>")
         h.addWidget(title)
         self.ptt_btn = QtWidgets.QPushButton("PUSH TO TALK\n(hold SPACE)")
         self.ptt_btn.setMinimumSize(190, 64)
@@ -112,6 +119,10 @@ class Dashboard(QtWidgets.QMainWindow):
         self.ptt_btn.pressed.connect(lambda: self.set_ptt(True))
         self.ptt_btn.released.connect(lambda: None if self.latch.isChecked() else self.set_ptt(False))
         self.latch = QtWidgets.QCheckBox("latch")
+        if not self.can_tx:
+            self.ptt_btn.setText("LISTEN ONLY")
+            self.ptt_btn.setEnabled(False)
+            self.latch.setEnabled(False)
         self.latch.toggled.connect(lambda on: self.set_ptt(on))
         pv = QtWidgets.QVBoxLayout()
         pv.addWidget(self.ptt_btn)
@@ -218,8 +229,9 @@ class Dashboard(QtWidgets.QMainWindow):
         for name, _ in BANDS:
             band.addItem(name)
         f.addRow("Band", band)
-        self.txf = self._spin(50, 6000, cfg.tx_freq / 1e6, 0.0125, 4, "MHz")
-        self.rxf = self._spin(50, 6000, cfg.rx_freq / 1e6, 0.0125, 4, "MHz")
+        flo, fhi = self.stats.get("freq_range", (50e6, 6000e6))
+        self.txf = self._spin(flo / 1e6, fhi / 1e6, cfg.tx_freq / 1e6, 0.0125, 4, "MHz")
+        self.rxf = self._spin(flo / 1e6, fhi / 1e6, cfg.rx_freq / 1e6, 0.0125, 4, "MHz")
         self.link_f = QtWidgets.QCheckBox("RX = TX (simplex)")
         self.link_f.setChecked(abs(cfg.tx_freq - cfg.rx_freq) < 1)
         self.txf.valueChanged.connect(self._on_txf)
@@ -235,9 +247,9 @@ class Dashboard(QtWidgets.QMainWindow):
         self.txg = self._slider(f, "TX gain", tgr[0], tgr[1], min(max(cfg.tx_gain, tgr[0]), tgr[1]), 0.25, 2, "dB",
                                 lambda x: (tb.set_tx_gain(x), self._recalc_budget()))
         self.rxg = self._slider(f, "RX gain", rgr[0], rgr[1], min(max(cfg.rx_gain, rgr[0]), rgr[1]), 0.5, 1, "dB", tb.set_rx_gain)
-        ragc = QtWidgets.QCheckBox("USRP RX AGC")
-        ragc.toggled.connect(tb.set_usrp_rx_agc)
-        ragc.setEnabled(cfg.mode == "usrp")
+        ragc = QtWidgets.QCheckBox("Automatic RX gain (in the radio)")
+        ragc.toggled.connect(tb.set_radio_rx_agc)
+        ragc.setEnabled(not cfg.sim)
         f.addRow(ragc)
         self.txl = self._slider(f, "TX digital level", 0.05, 0.9, cfg.tx_level, 0.01, 2, "FS",
                                 lambda x: (tb.set_tx_level(x), self._recalc_budget()),
@@ -248,8 +260,9 @@ class Dashboard(QtWidgets.QMainWindow):
         g = QtWidgets.QGroupBox("Power chain && calibration")
         f = QtWidgets.QFormLayout(g)
         pre = QtWidgets.QComboBox()
-        pre.addItems(list(USRP_PRESETS))
-        f.addRow("USRP", pre)
+        pre.addItems(list(RADIO_PRESETS))
+        pre.setCurrentText(next(k for k, v in RADIO_PRESETS.items() if v is self.preset))
+        f.addRow("Radio", pre)
         self.pmax = self._spin(-30, 30, self.preset["pmax"], 0.5, 1, "dBm", lambda _: self._recalc_budget())
         self.pmax.setToolTip("Output at full-scale CW and maximum TX gain. Measure it with a power meter!")
         f.addRow("Max out @ full gain", self.pmax)
@@ -274,11 +287,18 @@ class Dashboard(QtWidgets.QMainWindow):
             self.prof.addItem(f"{p.name}  ({p.codec} {p.codec_rate / 1000:g} kb/s, {p.occupied_bw / 1e3:.1f} kHz)", k)
         self.prof.setCurrentIndex(list(PROFILES).index(cfg.profile))
         f.addRow("Profile", self.prof)
-        self.mode = QtWidgets.QComboBox()
-        self.mode.addItems(["sim", "usrp"])
-        self.mode.setCurrentText(cfg.mode)
-        f.addRow("Mode", self.mode)
-        btn = QtWidgets.QPushButton("Apply profile / mode & restart")
+        self.radio = QtWidgets.QComboBox()
+        for k, text in RADIOS:
+            self.radio.addItem(text, k)
+        self.radio.setCurrentIndex([k for k, _ in RADIOS].index(cfg.radio))
+        f.addRow("Radio", self.radio)
+        self.radio_args = QtWidgets.QLineEdit(cfg.radio_args)
+        self.radio_args.setPlaceholderText("first one found")
+        self.radio_args.setToolTip('Which device, when there are several or it is on the network:\n'
+                                   'USRP "serial=..." or "addr=192.168.10.2", Pluto "ip:192.168.2.1", other "driver=lime"')
+        f.addRow("Device", self.radio_args)
+        self.radio.currentIndexChanged.connect(lambda _: self.radio_args.clear())
+        btn = QtWidgets.QPushButton("Apply profile / radio && restart")
         btn.clicked.connect(self.restart)
         f.addRow(btn)
         self._slider(f, "Preamble", 20, 400, cfg.preamble_ms, 10, 0, "ms", tb.set_preamble_ms,
@@ -291,7 +311,7 @@ class Dashboard(QtWidgets.QMainWindow):
 
         # ---- simulator
         g = QtWidgets.QGroupBox("Channel simulator")
-        g.setEnabled(cfg.mode == "sim")
+        g.setEnabled(cfg.sim)
         f = QtWidgets.QFormLayout(g)
         self.sim_snr = self._slider(f, "Es/N0", -5, 30, cfg.esn0_db, 0.5, 1, "dB", tb.set_esn0_db,
                                     "Signal-to-noise per symbol. The modem threshold is about 5 dB.")
@@ -321,7 +341,7 @@ class Dashboard(QtWidgets.QMainWindow):
             self._recalc_budget()
 
     def _on_preset(self, name):
-        self.preset = USRP_PRESETS[name]
+        self.preset = RADIO_PRESETS[name]
         self.pmax.setValue(self.preset["pmax"])
         self.rxfs.setValue(self.preset["rx_fs0"])
         self.lb_in["nf"].setValue(self.preset["nf"])
@@ -478,7 +498,7 @@ class Dashboard(QtWidgets.QMainWindow):
         form = QtWidgets.QFormLayout()
         self.lb_in = {}
         self.lb_auto = QtWidgets.QCheckBox("use live TX power estimate")
-        self.lb_auto.setChecked(self.cfg.mode == "usrp")   # in simulation: plan with a 5 W (37 dBm) PA
+        self.lb_auto.setChecked(not self.cfg.sim)   # in simulation: plan with a 5 W (37 dBm) PA
         self.lb_auto.toggled.connect(self._recalc_budget)
         form.addRow(self.lb_auto)
         for key, label, lo, hi, val, step, suf in [
@@ -504,7 +524,7 @@ class Dashboard(QtWidgets.QMainWindow):
         self.lb_table.verticalHeader().setVisible(False)
         right.addWidget(self.lb_table)
         sim_btn = QtWidgets.QPushButton("Simulate this distance: set the simulator SNR to the predicted value")
-        sim_btn.setEnabled(self.cfg.mode == "sim")
+        sim_btn.setEnabled(self.cfg.sim)
         sim_btn.clicked.connect(self._sim_distance)
         right.addWidget(sim_btn)
         right.addStretch(1)
@@ -560,12 +580,16 @@ class Dashboard(QtWidgets.QMainWindow):
 
     # ================================================================ actions
     def set_ptt(self, on):
+        if not self.can_tx:
+            return
         self.tb.set_ptt(on)
         self.ptt_btn.setStyleSheet("QPushButton { background:%s; font-size:13pt; font-weight:bold; border-radius:10px; }"
                                    % ("#c62828" if on else "#263238"))
         self.ptt_btn.setText("TRANSMITTING" if on else "PUSH TO TALK\n(hold SPACE)")
 
     def eventFilter(self, obj, ev):
+        if obj is self and ev.type() == QtCore.QEvent.WindowDeactivate and self.cfg.ptt and not self.latch.isChecked():
+            self.set_ptt(False)         # the key release would go to another window and leave us transmitting
         if ev.type() in (QtCore.QEvent.KeyPress, QtCore.QEvent.KeyRelease) and ev.key() == QtCore.Qt.Key_Space:
             focus = QtWidgets.QApplication.focusWidget()
             if isinstance(focus, (QtWidgets.QLineEdit, QtWidgets.QAbstractSpinBox)):
@@ -576,16 +600,28 @@ class Dashboard(QtWidgets.QMainWindow):
         return super().eventFilter(obj, ev)
 
     def restart(self):
-        a = self.args
-        argv = [os.path.abspath(sys.argv[0]), "--mode", self.mode.currentText(),
+        a, kind, dev = self.args, self.radio.currentData(), self.radio_args.text().strip()
+        if kind not in ("sim", self.cfg.radio) and not dev:      # look before closing what works
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            try:
+                found = radios.BACKENDS[kind].find()
+            finally:
+                QtWidgets.QApplication.restoreOverrideCursor()
+            if not found:
+                QtWidgets.QMessageBox.warning(self, "Radio not found", radios.missing(kind))
+                return
+            dev = found[0].args
+        same = kind == self.cfg.radio                            # another radio has another gain scale
+        argv = [os.path.abspath(sys.argv[0]), "--radio", kind, "--radio-args", dev, "--ppm", str(a.ppm),
                 "--profile", self.prof.currentData(), "--freq", str(self.txf.value() * 1e6),
-                "--rx-freq", str(self.rxf.value() * 1e6), "--tx-gain", str(self.txg.value()),
-                "--rx-gain", str(self.rxg.value()), "--tx-level", str(self.txl.value()),
-                "--usrp-args", a.usrp_args, "--tx-antenna", a.tx_antenna, "--rx-antenna", a.rx_antenna,
+                "--rx-freq", str(self.rxf.value() * 1e6), "--tx-level", str(self.txl.value()),
+                "--tx-antenna", a.tx_antenna, "--rx-antenna", a.rx_antenna,
                 "--audio-in", a.audio_in, "--audio-out", a.audio_out, "--esn0", str(self.cfg.esn0_db),
                 "--sim-offset", str(self.cfg.sim_freq_offset_hz), "--sim-ppm", str(self.cfg.sim_ppm),
                 "--sim-fading", str(self.cfg.sim_fading_hz), "--preamble-ms", str(self.tb.vtx.preamble_ms)]
         argv += ["--log-file", a.log_file]
+        if same:
+            argv += ["--tx-gain", str(self.txg.value()), "--rx-gain", str(self.rxg.value())]
         if a.sidetone:
             argv.append("--sidetone")
         if a.duplex:
@@ -605,11 +641,11 @@ class Dashboard(QtWidgets.QMainWindow):
     # ================================================================ estimates
     def _tx_chain(self, s):
         dbfs = s.get("tx_frame_dbfs")
-        usrp = self.pmax.value() + (self.txg.value() - self.preset["gmax"]) + (dbfs if dbfs is not None else 0)
-        pa = usrp + self.pa.value()
+        out = self.pmax.value() + (self.txg.value() - self.preset["gmax"]) + (dbfs if dbfs is not None else 0)
+        pa = out + self.pa.value()
         ant = pa - self.cable.value()
         eirp = ant + self.antg.value()
-        return dbfs, usrp, pa, ant, eirp, eirp - 2.15
+        return dbfs, out, pa, ant, eirp, eirp - 2.15
 
     def _recalc_budget(self, *_):
         if not hasattr(self, "lb_in"):
@@ -667,7 +703,7 @@ class Dashboard(QtWidgets.QMainWindow):
         self.led_sync.set(s.get("rx_rho", 0) > self.cfg.sync_threshold and locked)
         self.led_clip.set(s.get("mic_peak", 0) > 0.98)
 
-        dbfs, usrp, pa, ant, eirp, erp = self._tx_chain(s)
+        dbfs, out, pa, ant, eirp, erp = self._tx_chain(s)
         self._big("freq", f"{self.txf.value():.4f} MHz",
                   "simplex" if self.link_f.isChecked() else f"RX {self.rxf.value():.4f} MHz")
         if tx_on and dbfs is not None:
@@ -706,7 +742,7 @@ class Dashboard(QtWidgets.QMainWindow):
         if rl is not None and "data_syms" in rl:
             self.cview.set_syms(rl["data_syms"])
         self._refresh_spec(s)
-        self._refresh_rf(s, dbfs, usrp, pa, ant, eirp, erp, rx_dbfs, rx_dbm)
+        self._refresh_rf(s, dbfs, out, pa, ant, eirp, erp, rx_dbfs, rx_dbm)
         self._refresh_sync(s)
         self._refresh_log()
         if s.get("warning"):
@@ -732,7 +768,7 @@ class Dashboard(QtWidgets.QMainWindow):
         tav = s.get("ssync_tavg", RX_SPS) or RX_SPS
         jbs = s.get("jb_stats", {})
         rx = [("rfin", "RF in", f"{rx_dbfs:.1f} dBFS\n{self.rxf.value():.3f} MHz", None),
-              ("agc", "Resample + AGC", f"{RF_RATE / 1e3:g} -> {p.rx_rate / 1e3:g} kS/s\n{RX_SPS} samp/sym", None),
+              ("agc", "Channel filter + level", f"{RF_RATE / 1e3:g} -> {p.rx_rate / 1e3:g} kS/s\n{RX_SPS} samp/sym", None),
               ("fll", "Freq lock (FLL)", f"{freq:+.0f} Hz\n{s.get('fll_mode', '-')}", locked or None),
               ("timing", "Matched filter + timing", f"T {tav:.4f}\n{(tav / RX_SPS - 1) * 1e6:+.0f} ppm", locked or None),
               ("sync", "Frame sync", f"rho {s.get('rx_rho', 0):.2f}\nphase {s.get('rx_phase_deg', 0):+.0f} deg", locked or None),
@@ -779,11 +815,11 @@ class Dashboard(QtWidgets.QMainWindow):
             f"<b>{p.occupied_bw / 1e3:.2f} kHz</b>. Measured 99 % power bandwidth: TX "
             f"<b>{s.get('tx_obw_hz', 0) / 1e3:.2f} kHz</b> (while transmitting), RX {s.get('rx_obw_hz', 0) / 1e3:.2f} kHz. "
             f"Fits a {'12.5' if p.occupied_bw <= 11e3 else '25'} kHz channel. The display spans the full "
-            f"{RF_RATE / 1e3:g} kS/s USRP bandwidth. RX noise floor {s.get('rx_floor_dbfs', -120):.1f} dBFS over the band.")
+            f"{RF_RATE / 1e3:g} kS/s the modem works at. RX noise floor {s.get('rx_floor_dbfs', -120):.1f} dBFS over the band.")
 
-    def _refresh_rf(self, s, dbfs, usrp, pa, ant, eirp, erp, rx_dbfs, rx_dbm):
+    def _refresh_rf(self, s, dbfs, out, pa, ant, eirp, erp, rx_dbfs, rx_dbm):
         rows = [("DAC level (digital RMS)", f"{dbfs:.1f} dBFS" if dbfs is not None else "-", ""),
-                ("USRP output", f"{usrp:.1f}", fmt_w(lb.dbm_to_w(usrp))),
+                ("Radio output", f"{out:.1f}", fmt_w(lb.dbm_to_w(out))),
                 ("External PA output", f"{pa:.1f}", fmt_w(lb.dbm_to_w(pa))),
                 ("At antenna (after cable)", f"{ant:.1f}", fmt_w(lb.dbm_to_w(ant))),
                 ("EIRP (isotropic)", f"{eirp:.1f}", fmt_w(lb.dbm_to_w(eirp))),
@@ -821,8 +857,8 @@ class Dashboard(QtWidgets.QMainWindow):
             c.update()
         self.sync_lab.setText(
             f"<b>FLL state:</b> {s.get('fll_mode', '-')}<br>last frequency jump {s.get('fll_jump_hz', 0):+.0f} Hz<br>"
-            "<b>acquire</b>: wide loop, fast pull-in. <b>track</b>: narrow loop after the deframer measured the "
-            "error. <b>hold</b>: frozen on the last lock between overs, so the next over locks instantly.")
+            "<b>acquire</b>: wide loop, fast pull-in. <b>tuned</b>: offset measured from the preamble. "
+            "<b>track</b>: narrow loop once frames decode. <b>hold</b>: frozen on the last lock between overs, so the next over locks instantly.")
 
     def closeEvent(self, ev):
         self.timer.stop()
@@ -847,10 +883,32 @@ def _screenshots(win, outdir):
     QtCore.QTimer.singleShot(int(float(os.environ.get("WALKIE_SCREENSHOT_DELAY", "6")) * 1000), shot)
 
 
+def _leave_snap():
+    """The terminal of the VS Code snap passes on GTK settings of its own, and GTK then aborts the program."""
+    if "XDG_DATA_DIRS_VSCODE_SNAP_ORIG" in os.environ:
+        for k in list(os.environ):
+            if k.startswith("GTK_") or k in ("GSETTINGS_SCHEMA_DIR", "GIO_MODULE_DIR", "LOCPATH"):
+                del os.environ[k]
+        os.environ["XDG_DATA_DIRS"] = os.environ["XDG_DATA_DIRS_VSCODE_SNAP_ORIG"]
+
+
 def run_gui(args, cfg):
+    _leave_snap()
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
     app.setApplicationName("SDR Walkie-Talkie")
-    win = Dashboard(args, cfg)
+    try:
+        win = Dashboard(args, cfg)
+    except radios.RadioError as exc:
+        box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Warning, "The radio cannot be used", str(exc))
+        sim = box.addButton("Open the simulator", QtWidgets.QMessageBox.AcceptRole)
+        box.addButton("Quit", QtWidgets.QMessageBox.RejectRole)
+        box.exec_()
+        if box.clickedButton() is not sim:
+            return 2
+        args.radio = cfg.radio = "sim"
+        args.radio_args = cfg.radio_args = ""
+        cfg.tx_gain = cfg.rx_gain = None
+        win = Dashboard(args, cfg)
     win.show()
     if os.environ.get("WALKIE_SCREENSHOT"):
         _screenshots(win, os.environ["WALKIE_SCREENSHOT"])

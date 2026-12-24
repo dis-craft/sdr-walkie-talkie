@@ -7,6 +7,7 @@ Each line is:  <date> <time.ms> <TX|RX|PLAY> <EVENT> key=value key=value ...
     RX BADCRC                     sync word matched but the checksum failed (noise, or a damaged frame)
     RX FLL                        frequency-lock state changes
     PLAY PLC / FEC / LATE / SKIP  speaker side: frame concealed, rebuilt, arrived too late, skipped
+    PLAY RESYNC / DISCARD         another talker took over; leftover frames too few to play
 
 The file gets every line. The console gets overs, losses and state changes only.
 Read it with tools/logmon.py.

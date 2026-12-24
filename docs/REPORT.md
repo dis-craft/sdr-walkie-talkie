@@ -1,18 +1,18 @@
 # SDR walkie-talkie v2: engineering report
 
-This report covers what was wrong with the original ADALM-Pluto flowgraph, how it was redesigned for a USRP, and what was measured. It also covers which frequency and profile to use for range, and what is still unverified on real hardware.
+This report covers what was wrong with the original ADALM-Pluto flowgraph, how it was redesigned for a USRP and later for other radios, and what was measured. It also covers which frequency and profile to use for range, and what is still unverified on real hardware.
 
 **Summary**
 - The original design could not carry voice. Its transmitter sent every symbol four times, and its receiver's FEC decoder ran about 5× slower than real time.
 - v2 is a rewrite as a Python GNU Radio 3.10 application:
   - a coherent QPSK modem with soft-decision FEC
   - five voice profiles, from 16 kb/s Opus "HD" down to 1.6 kb/s Codec2 for maximum range
-  - USRP burst-mode push-to-talk
+  - push-to-talk that really switches the transmitter off, on a USRP, an ADALM-Pluto and (less tested) other SDRs
   - a jitter buffer
   - a live dashboard with nine tabs
 - In the real-time GNU Radio chain, every profile decodes voice down to about **Es/N0 = 5 dB**, with under 3 % frame loss at a 500 Hz carrier offset.
 - The decoder now takes 1–4 ms per frame. The old one took 96.8 ms per 20 ms frame.
-- Everything except real USRP hardware and real sound cards was tested in Ubuntu 24.04 with GNU Radio 3.10.9.2. The bench tests are in [HANDOFF.md](HANDOFF.md).
+- **No real radio has been used yet.** Two simulated USRPs and two simulated Plutos hold conversations with the normal program, in Ubuntu 24.04 with GNU Radio 3.10.9.2. The bench tests are in [HANDOFF.md](HANDOFF.md).
 
 ![dashboard](img/tab1.png)
 
@@ -36,7 +36,7 @@ The file is still in git history (commit `df941ea` and earlier) if you want to c
 | 1 | **Each symbol sent four times.** Bits were split into 2-bit symbols, then passed to `constellation_modulator`, which splits packed bytes into symbols itself. | Checked against GNU Radio 3.10's `generic_mod` source. | Each 2-bit value went out as `00,00,00,ss`, so every frame was 1696 symbols instead of 424. The TX needed 4× the airtime it had and the preamble was corrupted, so no frame ever decoded. | Our own TX block (`VoiceTx`) maps bits to symbols exactly once and shapes them with a polyphase RRC. A unit test checks the round trip. |
 | 2 | **Viterbi decoder far slower than real time.** | Timed at **96.8 ms per frame** against a 20 ms budget. | Even with #1 fixed, latency would grow without limit. | Vectorised numpy soft-decision Viterbi: 2–10 ms per frame, checked by a test. |
 | 3 | **Constellation not Gray-coded**, though the comment said it was. | Mapping `[0,1,2,3]` to 0/90/180/270°. | Half of the nearest-neighbour errors flipped 2 bits. | Gray-coded QPSK (00, 01, 11, 10 around the circle). |
-| 4 | **RX channel filter too narrow:** 12.5 kHz cutoff against a 13.25 kHz signal edge. | (21.2 k × 1.25) / 2 = 13.25 kHz. | Removed the band edges the FLL locks onto; any carrier offset made it worse. | RX resamples to 8 samples per symbol with fractional bandwidth 0.45. The RRC matched filter is the only channel filter. |
+| 4 | **RX channel filter too narrow:** 12.5 kHz cutoff against a 13.25 kHz signal edge. | (21.2 k × 1.25) / 2 = 13.25 kHz. | Removed the band edges the FLL locks onto; any carrier offset made it worse. | RX resamples to 8 samples per symbol with fractional bandwidth 0.45. v2 now has its own channel filter, wide enough for the signal plus the offset the FLL can pull in (§2.3). |
 | 5 | **Hard-decision Viterbi.** | | About 1.5–2 dB lost, which is 20–30 % of the range. | Soft decisions scaled by the measured Es/N0. Measured gain: **+1.5 dB** (§4.1). |
 | 6 | **Loss concealment only ran when the next good packet arrived.** The audio queue had no size limit. | After an outage of N frames, N concealment frames were made in one burst; the code allowed up to about 32 000. | Dropouts during fades, then latency that kept growing; clock drift between the two sound cards made it creep further. | A jitter buffer clocked by the speaker. Each slot plays voice, an Opus FEC rebuild of the lost frame, PLC, or silence. It skips frames when drift pushes the depth up. |
 | 7 | **PTT was a multiply-by-zero.** | | The TX LO and sample stream kept running: carrier leaked and the radio desensitised its own receiver. | UHD burst tags (`tx_sob`/`tx_eob`) turn the transmitter off between overs. RX is muted while transmitting. |
@@ -56,9 +56,10 @@ Other issues found and fixed while rebuilding:
 TX  mic/tone -> DC block -> HPF 150 Hz -> LPF (7 kHz Opus / 3.6 kHz Codec2) -> AGC -> gain -> tanh limiter
     -> VoiceTx: codec frame -> [seq 16 | payload | CRC-16] -> K=7 r1/2 conv (+6 tail)
        -> interleaver -> PN9 whitening -> Gray QPSK -> [SYNC 32 | data | pad] -> RRC 0.25 -> 200 kS/s, burst-tagged
-    -> USRP sink | channel simulator (AWGN, carrier offset, clock ppm, Rayleigh fading)
+    -> radio (USRP, Pluto, SoapySDR) | channel simulator (AWGN, carrier offset, clock ppm, Rayleigh fading)
 
-RX  USRP source | simulator -> resample to 8 samples/symbol -> AGC -> band-edge FLL (gear-shifted)
+RX  radio | simulator -> tuner -> channel filter, 8 samples/symbol -> level control -> band-edge FLL (gear-shifted)
+    (a carrier finder watches the unfiltered samples for the preamble and sets the tuner)
     -> RRC matched filter -> Gardner symbol sync -> VoiceRx:
        sync search (non-coherent, frequency hypotheses) -> phase from sync word -> feed-forward tracking
        -> soft demap -> de-whiten -> de-interleave -> soft Viterbi -> CRC -> jitter buffer -> codec -> speaker
@@ -92,6 +93,8 @@ Each step down the table gains about 1–2 dB of sensitivity and narrows the cha
 | `walkie/jitter.py` | Jitter buffer |
 | `walkie/linkbudget.py` | Path loss models, sensitivity, range |
 | `walkie/gr_blocks.py` | GNU Radio blocks: `VoiceTx`, `VoiceRx`, `AudioPlayout`, probes |
+| `walkie/receiver.py` | Receiver front end: tuner, channel filter, level control, FLL, matched filter, symbol sync, carrier finder |
+| `walkie/radios.py` | One class per kind of radio: finding it, rates, frequency and gain ranges, switching the transmitter |
 | `walkie/flowgraph.py` | Top block plus every live setter the dashboard uses |
 | `walkie/gui/` | Dashboard: main window, custom widgets, explanation texts |
 | `walkie/txrxlog.py` | TX/RX event log: every frame to a file, overs and losses to the console |
@@ -101,6 +104,30 @@ Each step down the table gains about 1–2 dB of sensitivity and narrows the cha
 | `tools/rx_sweep.py` | FER vs Es/N0 through the real GNU Radio receive chain, with loop-parameter sweeps |
 | `tests/` | pytest: 21 numpy tests run anywhere, plus 10 codec/GNU Radio tests |
 
+### 2.3 Receiver front end
+
+The first v2 receiver worked in the built-in simulator, where the signal is strong and nearly on frequency. Two simulated USRPs showed that this was not enough for a real radio:
+
+| Problem | Cause | Now |
+|---|---|---|
+| Weak signals decoded late or not at all | The AGC changed its gain by a fixed step and needed 10 s or more to reach a weak signal | The level control divides by the running RMS, so it settles equally fast at any level |
+| Carrier offsets above 1.5–3 kHz failed | The FLL alone can't pull in more | The carrier finder measures the preamble with an FFT and moves the tuner, up to ±40 kHz |
+| A strong neighbouring channel set the gain | The AGC came before any channel filter | The channel filter comes first |
+
+The preamble alternates between two opposite symbols. On air that is two equal tones exactly one symbol rate apart, which neither speech data nor noise looks like. Their midpoint is the carrier.
+
+### 2.4 Radios
+
+| Radio | Sample rate | Transmitter off between overs |
+|---|---|---|
+| USRP | 200 kS/s | UHD burst tags |
+| ADALM-Pluto | 600 kS/s, resampled | Full attenuation (89.75 dB) and transmit oscillator powered down |
+| SoapySDR | the lowest multiple of 200 kS/s the radio offers | Lowest gain, zeros sent |
+
+- **The oscillator leak stays out of the channel.** Each radio's receive oscillator sits beside the channel instead of on it.
+- **Half duplex.** The receiver stays muted until the last queued sample has left the antenna, so you never hear the end of your own over.
+- **Two talkers.** Each radio numbers its frames from a random start. The jitter buffer notices a jump in the numbers and starts afresh, so a quick reply isn't thrown away as "late".
+
 ## 3. Design decisions
 
 - **Sample rate 200 kS/s.** Every USRP family produces it exactly: B2xx, N2xx and X3xx at 100 or 200 MHz master clock. It is wide enough for the dashboard's spectrum view and narrow enough for USB 2.
@@ -109,7 +136,7 @@ Each step down the table gains about 1–2 dB of sensitivity and narrows the cha
   - QPSK needs a linear amplifier, or a class-AB one backed off 3 dB.
 - **Sync word.** 32 symbols with −17.8 dB peak autocorrelation sidelobes, detected non-coherently across 4 sub-blocks. That way a residual offset of up to about 0.1 cycles per symbol doesn't destroy the correlation peak. The deframer also tries frequency hypotheses of 0, ±0.05 and ±0.1 cycles per symbol.
 - **Opus in-band FEC.** Each packet also carries a low-rate copy of the previous frame. A single lost frame is rebuilt from the next one instead of being concealed.
-- **Burst mode.** The transmitter is off between overs, so you receive with no carrier leakage. Each over starts with an 80 ms preamble (adjustable) for AGC, FLL and timing to settle.
+- **Transmitter off between overs.** You receive with no carrier leakage (§2.4). Each over starts with an 80 ms preamble (adjustable) for the carrier finder, the FLL and the timing loop.
 - **Python instead of a GRC file.** The dashboard changes about 30 parameters live, rebuilds profiles, and reads internal state. The code is a normal `gr.top_block`, so all the GNU Radio tools still work.
 
 ## 4. Measured performance
@@ -223,9 +250,9 @@ Start it with `python3 walkie_talkie.py`. Hold **SPACE** or the PTT button to ta
 | Group | Settings |
 |---|---|
 | Voice | source (mic/tone), tone frequency and level, mic gain, mic AGC, limiter drive, RX volume (plus sidetone with `--sidetone`) |
-| Radio | band presets, TX/RX frequency, simplex/split, antenna length hint, TX/RX gain, USRP RX AGC, TX digital level |
-| Power chain & calibration | USRP model preset, max output at full gain, external PA gain, cable loss, antenna gain, RX full-scale level (makes the W/dBm figures absolute) |
-| Modem | profile and sim/usrp mode (applied with a restart), preamble length, sync threshold, jitter target. Opus FEC is on by default; turn it off with `--no-opus-fec` |
+| Radio | radio and device, band presets, TX/RX frequency, simplex/split, antenna length hint, TX/RX gain, RX AGC, TX digital level |
+| Power chain & calibration | radio model preset, max output at full gain, external PA gain, cable loss, antenna gain, RX full-scale level (makes the W/dBm figures absolute) |
+| Modem | profile (applied with a restart), preamble length, sync threshold, jitter target. Opus FEC is on by default; turn it off with `--no-opus-fec` |
 | Channel simulator | SNR, carrier offset, clock ppm, fading Doppler |
 
 **Tabs:**
@@ -256,7 +283,7 @@ The changes, each covered by a test or an identical-output check:
 
 ## 7. Limitations and calibration
 
-- **Not yet run on a real USRP or real sound card.** The UHD blocks, burst tags and ALSA/Pulse audio are standard GNU Radio, but untested here. [HANDOFF.md](HANDOFF.md) has the bench procedure.
+- **Not yet run on any real radio.** The simulated USRP replaces the UHD blocks. The simulated Pluto is driven through the real gr-iio and libiio. Neither shows USB timing, real filters or real crystals. The other radios were tested for settings and push-to-talk logic only. [HANDOFF.md](HANDOFF.md) has the bench procedure.
 - **Power figures in dBm and W are estimates.** They come from the USRP preset (B210: about 10 dBm at full gain), the gain, and the DAC level. Real output varies by ±3 dB or more with frequency and from unit to unit. Calibrate once with a power meter, or a spectrum analyser through an attenuator, and enter the value in *Power chain & calibration*. Calibrate the RX dBm the same way with a known signal-generator level.
 - **Half duplex only.** That is normal for a walkie-talkie: the receiver is muted while transmitting.
 - **QPSK needs a linear amplifier.** Drive a class-AB amplifier about 3 dB below compression and watch the spectrum tab for spectral regrowth (the "shoulders" beside the signal). A class-C (FM) brick would distort the signal.
@@ -266,7 +293,7 @@ The changes, each covered by a test or an identical-output check:
 
 ## 8. Recommended next steps
 
-1. Bench test with two USRPs over cable and attenuators: confirm the measured FER curve and the sensitivity in dBm (HANDOFF.md, stage 2).
+1. Bench test with two radios over cable and attenuators: confirm the measured FER curve and the sensitivity in dBm (HANDOFF.md, stage 2).
 2. Calibrate TX power and RX level.
 3. Add an amplifier, a band-pass filter and an LNA, then do an over-the-air test at increasing distances using the range tab's predictions.
 4. Add a call-sign field to the header if you operate on amateur bands.
