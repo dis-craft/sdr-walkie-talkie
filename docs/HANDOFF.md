@@ -12,8 +12,8 @@ This is the checklist for picking the project up on the Ubuntu machine. It cover
 | GNU Radio Companion flowgraph `walkie_sim.grc` (simulator) | Done; all five profiles run and decode |
 | TX/RX logs and `tools/logmon.py` | Done |
 | Dashboard (9 tabs, live controls) | Done; rendered and checked in Ubuntu 24.04 (offscreen) |
-| **USRP (UHD blocks, burst tags, antennas, gains)** | Two simulated USRPs hold a conversation without a lost frame. **Never run on hardware.** Stage 2 below |
-| **ADALM-Pluto (gr-iio)** | Same, with the real driver on two simulated Plutos. **Never run on hardware.** Stage 2b below |
+| **USRP (UHD blocks, burst tags, antennas, gains)** | Two simulated USRPs hold a conversation without a lost frame. On hardware, one B210 receiving its own signal over the air (2482.5 MHz, `std`, test tone) decoded 299 of 301 frames at 29 dB Es/N0 with no bit errors; the last 2 were cut off when the run stopped. **Two physical radios not yet tested.** Stage 2 below |
+| **ADALM-Pluto (gr-iio)** | Same, with the real driver on two simulated Plutos. On hardware, one Pluto receiving its own signal (2482.5 MHz, `std`) decoded 410 of 495 frames at 18 dB Es/N0. **The 17 % frame loss is unexplained, and two physical radios are not yet tested.** Stage 2b below |
 | Other radios (SoapySDR) | Settings and push-to-talk logic tested against simple simulated blocks. **Never run on hardware** |
 | **Real microphone and speaker (ALSA/Pulse/PipeWire)** | Works through the sound server with virtual devices (speech in, speech out). **Not yet checked with a physical mic and speaker.** Stage 1 below |
 | dBm and W readings | Estimates from datasheet presets until calibrated (stage 3) |
